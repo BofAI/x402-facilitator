@@ -13,6 +13,7 @@ import { UptoTronScheme } from "@bankofai/x402-tron/upto/facilitator";
 import { BatchSettlementTronScheme } from "@bankofai/x402-tron/batch-settlement/facilitator";
 import { createBatchSettlementPermit2DepositPayload, signVoucher } from "@bankofai/x402-tron/batch-settlement/client";
 import { computeChannelId, type ChannelConfig } from "@bankofai/x402-tron/batch-settlement";
+import { BatchSettlementChannelManager, BatchSettlementTronScheme as BatchSettlementServer } from "@bankofai/x402-tron/batch-settlement/server";
 import { createApp, type AppDeps } from "../src/server.js";
 import { refreshApiKeysCache } from "../src/auth.js";
 import { resetRateLimitState } from "../src/rate-limit.js";
@@ -129,7 +130,7 @@ function fixture(scheme: "upto" | "batch-settlement") {
     method: "POST", headers: { "content-type": "application/json", "X-API-KEY": "sdk21-test-key" },
     body: JSON.stringify({ x402Version: 2, paymentPayload: value, paymentRequirements: req }),
   });
-  return { state, writes, hooks, authorizations, post, signer };
+  return { state, writes, hooks, authorizations, authorizer, post, signer };
 }
 async function uptoPayment() {
   return new x402Client().register(network, new UptoClient(payerSigner))
@@ -285,13 +286,10 @@ describe("published SDK 2.1 TRON batch-settlement through createApp HTTP", () =>
     expect(test.writes[0].functionName).toBe("settle");
     expect(db.saved[0].amount).toBe("4000");
   });
-  it("settles the zero-timeout SDK refund envelope and verifies it with authorizer metadata", async () => {
+  it("verifies refund vouchers with authorizer metadata and rejects unsigned refund settlement", async () => {
     const test = fixture("batch-settlement"), payload = await batchManagement("refund");
     const verify = await test.post("/verify", payload);
     expect(verify.status).toBe(200);
-    // The manager sends extra: {}, while the SDK's refund verifier requires the
-    // receiver-authorizer declaration. Its management path calls /settle directly.
-    // The registry SDK2.0.0/Core1.1.1 combination has the same existing boundary.
     expect(await verify.json()).toMatchObject({ isValid: false,
       invalidReason: "invalid_batch_settlement_tron_receiver_authorizer_mismatch" });
     const declared = await test.post("/verify", payload, {
@@ -300,10 +298,39 @@ describe("published SDK 2.1 TRON batch-settlement through createApp HTTP", () =>
     expect(await declared.json()).toMatchObject({ isValid: true });
     const response = await test.post("/settle", payload);
     expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({ success: true, amount: "2000", payer, transaction,
-      extra: { channelState: { balance: "8000", refundNonce: "1" } } });
+    expect(await response.json()).toMatchObject({ success: false, transaction: "",
+      errorReason: "invalid_batch_settlement_tron_refund_authorization_required" });
+    expect(test.writes).toHaveLength(0);
+  });
+  it("settles the signed zero-timeout refund from the SDK channel manager", async () => {
+    const test = fixture("batch-settlement");
+    test.state.claimed = 8000n;
+    const voucher = await signVoucher(payerSigner, channelId, "8000", network);
+    const scheme = new BatchSettlementServer(receiver, { receiverAuthorizerSigner: test.authorizer });
+    await scheme.getStorage().updateChannel(channelId, () => ({
+      channelId, channelConfig: channel, chargedCumulativeAmount: "8000", signedMaxClaimable: "8000",
+      signature: voucher.signature, balance: "10000", totalClaimed: "8000",
+      withdrawRequestedAt: 0, refundNonce: 0, lastRequestTimestamp: 0,
+    }));
+    const manager = new BatchSettlementChannelManager({
+      scheme, receiver, token: asset, network,
+      facilitator: {
+        getSupported: vi.fn(),
+        verify: vi.fn(),
+        settle: async (payload, requirements) => {
+          expect(requirements.maxTimeoutSeconds).toBe(0);
+          const response = await test.post("/settle", payload, requirements);
+          expect(response.status).toBe(200);
+          const settled = await response.json();
+          expect(settled).toMatchObject({ success: true, amount: "2000", payer, transaction,
+            extra: { channelState: { balance: "8000", refundNonce: "1" } } });
+          return settled;
+        },
+      },
+    });
+    await expect(manager.refundIdleChannels({ idleSecs: 1 })).resolves.toEqual([{ channel: channelId, transaction }]);
     expect(test.writes[0].functionName).toBe("refundWithSignature");
-    expect(test.authorizations[0].primaryType).toBe("Refund");
+    expect(test.authorizations.map(({ primaryType }) => primaryType)).toEqual(["Refund"]);
     expect(db.saved[0].amount).toBe("2000");
   });
   it.each(["deposit", "voucher"] as const)("rejects zero-timeout %s at the HTTP schema before Core", async type => {
