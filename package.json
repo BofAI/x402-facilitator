@@ -1,6 +1,6 @@
 {
   "name": "x402-facilitator",
-  "version": "2.3.4",
+  "version": "2.3.5",
   "description": "x402 Facilitator service (TypeScript, @bankofai/x402-* ecosystem)",
   "type": "module",
   "private": true,
@@ -21,8 +21,8 @@
   "dependencies": {
     "@1password/sdk": "^0.5.0",
     "@bankofai/agent-wallet": "3.0.0",
-    "@bankofai/x402-tron": "2.1.5",
-    "@bankofai/x402-tron-extensions": "2.1.5",
+    "@bankofai/x402-tron": "2.1.6",
+    "@bankofai/x402-tron-extensions": "2.1.6",
     "@hono/node-server": "^2.1.6",
     "@x402/core": "2.32.0",
     "@x402/evm": "2.32.0",
@@ -56,7 +56,7 @@
       "validator": "13.15.35"
     },
     "follow-redirects": "^1.16.3",
-    "ws": "^8.22.2",
+    "ws": "^8.23.1",
     "esbuild": "^0.28.2",
     "zod": "$zod",
     "eslint": {

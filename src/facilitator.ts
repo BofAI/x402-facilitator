@@ -98,8 +98,8 @@ async function registerTronNetwork(setup: NetworkSetup, opts: BuildFacilitatorOp
   }
 
   if (has("batch-settlement")) {
-    // Same agent-wallet doubles as the receiver-authorizer (signs ClaimBatch /
-    // Refund TIP-712 digests; its address is published as receiverAuthorizer).
+    // The agent-wallet signs ClaimBatch TIP-712 digests and advertises its
+    // address as receiverAuthorizer. Refunds carry the merchant's signatures.
     const authorizerSigner = await buildTronAuthorizerSigner(caip, opts.walletDependencies);
     facilitator.register(caip, new BatchSettlementTronScheme(signer, authorizerSigner));
     logger.info("Registered batch-settlement (TRON)", {

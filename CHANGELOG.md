@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.5] - 2026-12-02
+
+### Changed
+
+- Upgrade the TRON SDK and resource extension to 2.1.6. TRON batch refund settlements require a receiver-authorizer signature in the request.
+
+### Security
+
+- Limit GasFree proxy signing and forwarding to supported business methods and paths. Reject upstream redirects.
+- Upgrade the transitive WebSocket dependency to ws 8.23.1 for GHSA-37g9-w4hg-h9qr.
+
 ## [2.3.4] - 2026-11-26
 
 ### Changed
