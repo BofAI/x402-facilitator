@@ -1,5 +1,5 @@
 /**
- * Transparent proxy to the GasFree Open API:
+ * Proxy for approved routes on the GasFree Open API:
  *
  *   /mainnet/...  ->  <upstream_mainnet>/tron/...   (HMAC signed)
  *   /nile/...     ->  <upstream_nile>/nile/...      (HMAC signed)
@@ -9,7 +9,7 @@
  * forwarded — the proxy injects its own ApiKey credentials server-side.
  */
 import { createHmac } from "node:crypto";
-import type { Hono } from "hono";
+import type { Handler, Hono } from "hono";
 import { logger } from "./logger.js";
 
 // ---------------------------------------------------------------------------
@@ -60,40 +60,38 @@ export function buildAuthHeaders(
 
 export type Profile = "mainnet" | "nile";
 
-function collapsePath(path: string): string {
-  const parts = path.split("/").filter(Boolean);
-  const out = "/" + parts.join("/");
-  if (out === "/tron") return "/tron/";
-  if (out === "/nile") return "/nile/";
-  return out;
-}
+const SUBMIT_PATH = "/api/v1/gasfree/submit";
+const CONFIG_PATHS = new Set([
+  "/api/v1/config/provider/all",
+  "/api/v1/config/token/all",
+]);
+// Account addresses and trace IDs cannot introduce another URL path segment.
+const LOOKUP_PATH = /^\/api\/v1\/(?:address|gasfree)\/[A-Za-z0-9_-]+$/;
 
 /**
- * Map a client path (/mainnet, /nile) to (upstreamBase, upstreamPath, profile),
- * or null if it is not under /mainnet or /nile. upstreamPath is used for both the
- * request URL and HMAC signing (no query).
+ * Allow supported method and path pairs before constructing the upstream path
+ * used for both the request URL and HMAC signing.
  */
 export function resolveUpstream(
+  method: string,
   clientPath: string,
   upstreamMainnet: string,
   upstreamNile: string,
 ): { base: string; path: string; profile: Profile } | null {
-  const raw = clientPath.startsWith("/") ? clientPath : `/${clientPath}`;
-  const path = raw.length > 1 ? raw.replace(/\/+$/, "") : raw;
+  const match = /^\/(mainnet|nile)(\/.*)$/.exec(clientPath);
+  if (!match) return null;
 
-  if (path === "/mainnet" || path.startsWith("/mainnet/")) {
-    const rest = path.slice("/mainnet".length);
-    const upstreamPath = !rest ? "/tron/" : collapsePath("/tron" + (rest.startsWith("/") ? rest : `/${rest}`));
-    return { base: upstreamMainnet.replace(/\/+$/, ""), path: upstreamPath, profile: "mainnet" };
+  const [, profile, path] = match;
+  // Reserve the submit route before matching the trace ID lookup.
+  const allowed = path.toLowerCase() === SUBMIT_PATH
+    ? method === "POST" && path === SUBMIT_PATH
+    : method === "GET" && (CONFIG_PATHS.has(path) || LOOKUP_PATH.test(path));
+  if (!allowed) return null;
+
+  if (profile === "mainnet") {
+    return { base: upstreamMainnet.replace(/\/+$/, ""), path: `/tron${path}`, profile };
   }
-
-  if (path === "/nile" || path.startsWith("/nile/")) {
-    const rest = path.slice("/nile".length);
-    const upstreamPath = !rest ? "/nile/" : collapsePath("/nile" + (rest.startsWith("/") ? rest : `/${rest}`));
-    return { base: upstreamNile.replace(/\/+$/, ""), path: upstreamPath, profile: "nile" };
-  }
-
-  return null;
+  return { base: upstreamNile.replace(/\/+$/, ""), path: `/nile${path}`, profile: "nile" };
 }
 
 // ---------------------------------------------------------------------------
@@ -207,16 +205,17 @@ function concatBytes(chunks: Uint8Array[]): Uint8Array {
   return out;
 }
 
-async function proxyRequest(req: Request, path: string, settings: GasFreeProxySettings | null): Promise<Response> {
+async function proxyRequest(req: Request, settings: GasFreeProxySettings | null): Promise<Response> {
   if (settings === null) {
     return json(503, { detail: "gasfree_open_proxy not initialized" });
   }
 
-  const resolved = resolveUpstream(path, settings.upstreamMainnet, settings.upstreamNile);
+  const reqUrl = new URL(req.url);
+  const resolved = resolveUpstream(req.method, reqUrl.pathname, settings.upstreamMainnet, settings.upstreamNile);
   if (resolved === null) {
     return json(404, {
-      error: "unknown_prefix",
-      message: "Use /mainnet/... or /nile/... (maps to official /tron/... and /nile/...)",
+      error: "route_not_found",
+      message: "Unsupported GasFree method or path",
     });
   }
 
@@ -230,9 +229,7 @@ async function proxyRequest(req: Request, path: string, settings: GasFreeProxySe
 
   const auth = buildAuthHeaders(req.method, resolved.path, creds.key, creds.secret);
 
-  const reqUrl = new URL(req.url);
-  let upstreamUrl = `${resolved.base}${resolved.path}`;
-  if (reqUrl.search) upstreamUrl += reqUrl.search;
+  const upstreamUrl = `${resolved.base}${resolved.path}${reqUrl.search}`;
 
   const bodyBytes = METHODS_TYPICALLY_WITH_BODY.has(req.method.toUpperCase())
     ? new Uint8Array(await req.arrayBuffer())
@@ -249,6 +246,7 @@ async function proxyRequest(req: Request, path: string, settings: GasFreeProxySe
       method: req.method,
       headers,
       body: hasBody ? bodyBytes : undefined,
+      redirect: "error",
       // undici has no default timeout; bound it so a stalled upstream cannot pin
       // the connection indefinitely (v1 used httpx timeout=60s).
       signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
@@ -328,16 +326,15 @@ async function proxyRequest(req: Request, path: string, settings: GasFreeProxySe
 }
 
 /**
- * Register the GasFree transparent-proxy routes on a hono app.
+ * Register the GasFree proxy namespaces on a Hono app.
  *
  * @param app - The hono app.
  * @param getSettings - Returns current proxy settings (resolved at startup), or null if uninitialized.
  */
 export function registerGasFreeProxy(app: Hono, getSettings: () => GasFreeProxySettings | null): void {
-  const handler = (c: { req: { raw: Request; path: string } }) =>
-    proxyRequest(c.req.raw, c.req.path, getSettings());
+  const handler: Handler = (c) => proxyRequest(c.req.raw, getSettings());
   for (const prefix of ["/mainnet", "/nile"]) {
-    app.all(prefix, (c) => handler(c));
-    app.all(`${prefix}/*`, (c) => handler(c));
+    app.all(prefix, handler);
+    app.all(`${prefix}/*`, handler);
   }
 }

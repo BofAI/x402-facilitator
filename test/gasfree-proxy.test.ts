@@ -23,6 +23,11 @@ const NILE_SETTINGS: GasFreeProxySettings = {
   upstreamMainnet: "https://open.gasfree.io",
 };
 
+const BOTH_NETWORKS: GasFreeProxySettings = {
+  ...NILE_SETTINGS,
+  mainnetCreds: { key: "mainnet-key", secret: "mainnet-test-secret" },
+};
+
 /** Build an app with the proxy registered and a captured fetch mock. */
 function appWith(settings: GasFreeProxySettings, response: Response) {
   const fetchMock = vi.fn(async () => response);
@@ -52,24 +57,59 @@ describe("generateApiSignature", () => {
 
 describe("resolveUpstream", () => {
   it.each([
-    ["/mainnet", "/tron/"],
-    ["/mainnet/", "/tron/"],
-    ["/mainnet/api/v1/foo", "/tron/api/v1/foo"],
-    ["/nile", "/nile/"],
-    ["/nile/api/v1/config/token/all", "/nile/api/v1/config/token/all"],
-  ])("maps %s -> %s", (clientPath, expectedPath) => {
-    const out = resolveUpstream(clientPath, "https://open.gasfree.io", "https://open-test.gasfree.io");
-    expect(out).not.toBeNull();
-    expect(out!.path).toBe(expectedPath);
-    expect(out!.base).toBe(out!.profile === "mainnet" ? "https://open.gasfree.io" : "https://open-test.gasfree.io");
-  });
-
-  it("returns null for unknown prefix", () => {
-    expect(resolveUpstream("/verify", "https://a.io", "https://b.io")).toBeNull();
+    ["GET", "/api/v1/config/provider/all"],
+    ["GET", "/api/v1/config/token/all"],
+    ["GET", "/api/v1/address/TKjDQRKPJq5DjGAtWe7GNHWPHGqdK9LmJv"],
+    ["GET", "/api/v1/gasfree/example-trace-id"],
+    ["POST", "/api/v1/gasfree/submit"],
+  ])("maps %s %s on both networks", (method, path) => {
+    const mainnetBase = "https://mainnet.gasfree.test";
+    const nileBase = "https://nile.gasfree.test";
+    expect(resolveUpstream(method, `/mainnet${path}`, mainnetBase, nileBase)).toEqual({
+      base: mainnetBase, path: `/tron${path}`, profile: "mainnet",
+    });
+    expect(resolveUpstream(method, `/nile${path}`, mainnetBase, nileBase)).toEqual({
+      base: nileBase, path: `/nile${path}`, profile: "nile",
+    });
   });
 });
 
 describe("proxy request", () => {
+  it.each([
+    ["GET", "/mainnet"],
+    ["GET", "/nile/api/v1/example/unknown"],
+    ["GET", "/mainnet/api/v1/example/unknown"],
+    ["HEAD", "/nile/api/v1/config/token/all"],
+    ["PUT", "/nile/api/v1/config/token/all"],
+    ["POST", "/mainnet/api/v1/config/provider/all"],
+    ["GET", "/mainnet/api/v1/gasfree/submit"],
+    ["GET", "/nile/api/v1/gasfree/example/trace"],
+    ["GET", "/nile/api/v1/gasfree/example%20trace"],
+    ["GET", "/mainnet/api/v1//config/provider/all"],
+    ["GET", "/mainnet/api/v1/config/provider/all/"],
+  ])("returns 404 locally for %s %s", async (method, path) => {
+    const { app, fetchMock } = appWith(BOTH_NETWORKS, new Response("{}"));
+    const response = await app.request(path, { method });
+
+    expect(response.status).toBe(404);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("uses the validated path for both the mainnet signature and upstream request", async () => {
+    const { app, fetchMock } = appWith(BOTH_NETWORKS, new Response("{}"));
+    const path = "/api/v1/gasfree/example-trace-id";
+    const response = await app.request(`/mainnet${path}?limit=1`);
+
+    expect(response.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      `${BOTH_NETWORKS.upstreamMainnet}/tron${path}?limit=1`,
+      expect.objectContaining({ method: "GET", redirect: "error" }),
+    );
+    const headers = sentHeaders(fetchMock);
+    const signature = nodeStyleSignature("GET", `/tron${path}`, Number(headers["timestamp"]), "mainnet-test-secret");
+    expect(headers["authorization"]).toBe(`ApiKey mainnet-key:${signature}`);
+  });
+
   it("forwards GasFree auth and strips client Authorization / secrets", async () => {
     const resp = new Response('{"ok":true}', { status: 200, headers: { "content-type": "application/json" } });
     const { app, fetchMock } = appWith(NILE_SETTINGS, resp);
