@@ -14,6 +14,7 @@
  * (should_group_status_codes=True) and untemplated routes report handler="none"
  * (should_group_untemplated=True).
  */
+import { randomUUID } from "node:crypto";
 import { STATUS_CODES } from "node:http";
 import { collectDefaultMetrics, Counter, Histogram, Summary, Registry } from "prom-client";
 import type { Context, MiddlewareHandler } from "hono";
@@ -111,6 +112,7 @@ export const metricsMiddleware: MiddlewareHandler = async (c, next) => {
         errorCode: failure?.errorCode ?? (bodyTooLarge ? "body_too_large" : undefined),
         errorReason: failure?.errorReason,
         errorMessage: failure?.errorMessage ?? (bodyTooLarge ? "Request body too large" : STATUS_CODES[statusCode]),
+        upstream: failure?.upstream,
         request: {
           path: url.pathname.slice(0, 512),
           queryKeys: [...queryKeys],
@@ -118,7 +120,7 @@ export const metricsMiddleware: MiddlewareHandler = async (c, next) => {
           body: failure?.requestBody,
         },
         durationMs: seconds * 1000,
-        ...(requestId && /^[a-zA-Z0-9_-]{1,80}$/.test(requestId) ? { requestId } : {}),
+        requestId: requestId && /^[a-zA-Z0-9_-]{1,80}$/.test(requestId) ? requestId : randomUUID(),
       });
     }
     httpRequestSizeBytes.observe({ handler }, Number(c.req.header("content-length") ?? 0));

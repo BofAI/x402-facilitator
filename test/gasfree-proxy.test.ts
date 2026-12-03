@@ -274,6 +274,7 @@ describe("GasFree HTTP error metrics and logs", () => {
       source: "proxy", errorCode: "route_not_found",
       errorMessage: "Unsupported GasFree method or path",
       request: { path: "/nile/unsupported-path", queryKeys: [] },
+      requestId: expect.stringMatching(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/),
     }));
   });
 
@@ -337,16 +338,54 @@ describe("GasFree HTTP error metrics and logs", () => {
   });
 });
 
-describe("GasFree proxy upstream response read errors (P1-12)", () => {
+describe("GasFree proxy upstream transport and response errors", () => {
   function appWithFetch(fetchImpl: () => Promise<Response>) {
     vi.stubGlobal("fetch", vi.fn(fetchImpl));
     const app = new Hono();
+    app.use("*", metricsMiddleware);
     registerGasFreeProxy(app, () => NILE_SETTINGS);
     return app;
   }
 
+  it("logs the redacted connection cause with the originating request", async () => {
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const cause = Object.assign(new Error("connect ECONNREFUSED https://upstream.invalid/gf-secret"), {
+      code: "ECONNREFUSED",
+    });
+    const app = appWithFetch(async () => { throw new TypeError("fetch failed", { cause }); });
+    const res = await app.request("/nile/api/v1/config/token/all", {
+      headers: { "X-Request-ID": "gasfree-connection-1" },
+    });
+
+    expect(res.status).toBe(502);
+    expect(await res.json()).toEqual({ code: "bad_gateway", message: "Upstream request failed" });
+    expect(warn).toHaveBeenCalledExactlyOnceWith("GasFree HTTP request failed", expect.objectContaining({
+      errorCode: "upstream_request_failed",
+      requestId: "gasfree-connection-1",
+      upstream: { errorType: "TypeError", errorCode: "ECONNREFUSED", errorMessage: "connect ECONNREFUSED [redacted URL]" },
+    }));
+    expect(JSON.stringify(warn.mock.calls)).not.toMatch(/upstream\.invalid|gf-secret/);
+  });
+
+  it("logs the configured timeout on the same 502 warning", async () => {
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const app = appWithFetch(async () => { throw new DOMException("Request took too long", "TimeoutError"); });
+    const res = await app.request("/nile/api/v1/config/token/all", {
+      headers: { "X-Request-ID": "gasfree-timeout-1" },
+    });
+
+    expect(res.status).toBe(502);
+    expect(await res.json()).toEqual({ code: "bad_gateway", message: "Upstream request timed out" });
+    expect(warn).toHaveBeenCalledExactlyOnceWith("GasFree HTTP request failed", expect.objectContaining({
+      errorCode: "upstream_timeout",
+      requestId: "gasfree-timeout-1",
+      upstream: { errorType: "TimeoutError", errorMessage: "Request took too long", timeoutMs: 60_000 },
+    }));
+  });
+
   it("returns 502 when the upstream body stream throws (unreadable body)", async () => {
-    const badResp = new Response("ok", { status: 200 });
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const badResp = new Response("ok", { status: 200, headers: { "Content-Encoding": "gzip" } });
     // Force the streaming reader to throw, simulating a body that becomes
     // unreadable mid-transfer (the guard streams, it does not call arrayBuffer()).
     vi.spyOn(badResp, "body", "get").mockReturnValue({
@@ -356,9 +395,17 @@ describe("GasFree proxy upstream response read errors (P1-12)", () => {
     const res = await app.request("/nile/api/v1/config/token/all");
     expect(res.status).toBe(502);
     expect(await res.json()).toEqual({ code: "bad_gateway", message: "Upstream response could not be read" });
+    expect(warn).toHaveBeenCalledExactlyOnceWith("GasFree HTTP request failed", expect.objectContaining({
+      errorCode: "upstream_response_read_failed",
+      upstream: {
+        statusCode: 200, receivedBytes: 0, contentEncoding: "gzip",
+        errorType: "Error", errorMessage: "unexpected end of stream",
+      },
+    }));
   });
 
   it("returns 502 before reading when Content-Length exceeds the limit", async () => {
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
     // A hostile upstream advertises a huge payload; the body must never be read.
     const resp = new Response(new Uint8Array(0), {
       status: 200,
@@ -371,15 +418,24 @@ describe("GasFree proxy upstream response read errors (P1-12)", () => {
     expect(await res.json()).toEqual({ code: "bad_gateway", message: "Upstream response too large" });
     // Body was never streamed because the Content-Length pre-check rejected first.
     expect(readerSpy).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledExactlyOnceWith("GasFree HTTP request failed", expect.objectContaining({
+      statusCode: 502, errorCode: "upstream_response_too_large",
+      upstream: { statusCode: 200, declaredBytes: 16 * 1024 * 1024 + 1, limitBytes: 16 * 1024 * 1024 },
+    }));
   });
 
   it("returns 502 when upstream response exceeds the size limit", async () => {
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
     const oversized = new Uint8Array(16 * 1024 * 1024 + 1);
     const resp = new Response(oversized, { status: 200 });
     const app = appWithFetch(async () => resp);
     const res = await app.request("/nile/api/v1/config/token/all");
     expect(res.status).toBe(502);
     expect(await res.json()).toEqual({ code: "bad_gateway", message: "Upstream response too large" });
+    expect(warn).toHaveBeenCalledExactlyOnceWith("GasFree HTTP request failed", expect.objectContaining({
+      statusCode: 502, errorCode: "upstream_response_too_large",
+      upstream: { statusCode: 200, receivedBytes: oversized.byteLength, limitBytes: 16 * 1024 * 1024 },
+    }));
   });
 
   it("still passes through a normal 200 response", async () => {

@@ -10,9 +10,20 @@
  */
 import { createHmac } from "node:crypto";
 import type { Context, Handler, Hono } from "hono";
-import { logger } from "./logger.js";
 
 type SubmitLogFields = Record<string, string | number>;
+
+interface UpstreamFailureDetails {
+  statusCode?: number;
+  errorType?: string;
+  errorCode?: string;
+  errorMessage?: string;
+  timeoutMs?: number;
+  declaredBytes?: number;
+  receivedBytes?: number;
+  limitBytes?: number;
+  contentEncoding?: string;
+}
 
 declare module "hono" {
   interface ContextVariableMap {
@@ -22,6 +33,7 @@ declare module "hono" {
       errorReason?: string;
       errorMessage?: string;
       requestBody?: SubmitLogFields;
+      upstream?: UpstreamFailureDetails;
     };
   }
 }
@@ -211,10 +223,10 @@ function proxyFailure(
   status: number,
   errorCode: string,
   body: { detail: string } | { message: string; code?: string; error?: string },
-  requestBody?: SubmitLogFields,
+  details?: { requestBody?: SubmitLogFields; upstream?: UpstreamFailureDetails },
 ): Response {
   c.set("gasFreeFailure", {
-    source: "proxy", errorCode, errorMessage: "detail" in body ? body.detail : body.message, requestBody,
+    source: "proxy", errorCode, errorMessage: "detail" in body ? body.detail : body.message, ...details,
   });
   return json(status, body);
 }
@@ -271,6 +283,17 @@ function errorText(value: unknown, secrets: unknown[]): string | undefined {
     .replace(/\s+/g, " ").trim().slice(0, 512) || undefined;
 }
 
+function upstreamException(error: unknown, secrets: unknown[]): UpstreamFailureDetails {
+  const cause = error instanceof Error && error.cause instanceof Error ? error.cause : error;
+  const code = cause instanceof Error && "code" in cause ? cause.code : undefined;
+  return {
+    errorType: error instanceof Error ? errorText(error.name, secrets) : undefined,
+    errorCode: typeof code === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? errorText(code, secrets) : undefined,
+    errorMessage: errorText(cause instanceof Error ? cause.message : String(cause), secrets),
+    timeoutMs: error instanceof Error && error.name === "TimeoutError" ? UPSTREAM_TIMEOUT_MS : undefined,
+  };
+}
+
 /** Concatenate Uint8Array chunks into a single buffer. */
 function concatBytes(chunks: Uint8Array[]): Uint8Array {
   let total = 0;
@@ -322,8 +345,8 @@ async function proxyRequest(c: Context, settings: GasFreeProxySettings | null): 
 
   // POST is only allowed for GasFree submit. Decode its body only on failure.
   const submitPayload = () => req.method === "POST" ? parseLogJson(bodyBytes) : undefined;
-  const gatewayFailure = (code: string, message: string) =>
-    proxyFailure(c, 502, code, { code: "bad_gateway", message }, submitLogFields(submitPayload()));
+  const gatewayFailure = (code: string, message: string, upstream: UpstreamFailureDetails, payload = submitPayload()) =>
+    proxyFailure(c, 502, code, { code: "bad_gateway", message }, { upstream, requestBody: submitLogFields(payload) });
   const requestSecrets = (payload: Record<string, unknown> | undefined) => [
     auth.Authorization, auth.Authorization.split(":").at(-1), creds.key, creds.secret,
     req.headers.get("authorization"), req.headers.get("x-api-key"), req.headers.get("cookie"),
@@ -343,13 +366,11 @@ async function proxyRequest(c: Context, settings: GasFreeProxySettings | null): 
       signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     });
   } catch (err) {
-    const timedOut = err instanceof Error && err.name === "TimeoutError";
-    logger.warn("GasFree open proxy upstream error", {
-      err: errorText(String(err), requestSecrets(submitPayload())), timedOut,
-    });
-    return timedOut
-      ? gatewayFailure("upstream_timeout", "Upstream request timed out")
-      : gatewayFailure("upstream_request_failed", "Upstream request failed");
+    const payload = submitPayload();
+    const details = upstreamException(err, requestSecrets(payload));
+    return details.timeoutMs
+      ? gatewayFailure("upstream_timeout", "Upstream request timed out", details, payload)
+      : gatewayFailure("upstream_request_failed", "Upstream request failed", details, payload);
   }
 
   const status = upstreamResp.status;
@@ -358,19 +379,14 @@ async function proxyRequest(c: Context, settings: GasFreeProxySettings | null): 
   // Pre-reject when the upstream advertises a payload larger than the limit,
   // before buffering any of it. A malicious/errant upstream setting a huge
   // Content-Length never gets read into memory.
-  const declared = upstreamResp.headers.get("content-length");
-  if (!bodyless && declared) {
-    const declaredBytes = Number(declared);
-    if (Number.isFinite(declaredBytes) && declaredBytes > MAX_UPSTREAM_CONTENT_LENGTH) {
-      logger.warn("GasFree upstream response exceeded Content-Length limit", {
-        status,
-        bytes: declaredBytes,
-        limit: MAX_UPSTREAM_CONTENT_LENGTH,
-      });
-      return gatewayFailure("upstream_response_too_large", "Upstream response too large");
-    }
+  const declaredBytes = Number(upstreamResp.headers.get("content-length") ?? NaN);
+  if (!bodyless && Number.isFinite(declaredBytes) && declaredBytes > MAX_UPSTREAM_CONTENT_LENGTH) {
+    return gatewayFailure("upstream_response_too_large", "Upstream response too large", {
+      statusCode: status, declaredBytes, limitBytes: MAX_UPSTREAM_CONTENT_LENGTH,
+    });
   }
 
+  let total = 0;
   try {
     // Stream the body and accumulate byte length so we can abort as soon as the
     // limit is exceeded, rather than buffering the entire (potentially huge)
@@ -382,7 +398,6 @@ async function proxyRequest(c: Context, settings: GasFreeProxySettings | null): 
       throw new Error("upstream body is not readable");
     }
     const chunks: Uint8Array[] = [];
-    let total = 0;
     if (reader) {
       for (;;) {
         const { done, value } = await reader.read();
@@ -390,12 +405,9 @@ async function proxyRequest(c: Context, settings: GasFreeProxySettings | null): 
         total += value.byteLength;
         if (total > MAX_UPSTREAM_RESPONSE_BYTES) {
           await reader.cancel().catch(() => {});
-          logger.warn("GasFree upstream response exceeded size limit while streaming", {
-            status,
-            bytes: total,
-            limit: MAX_UPSTREAM_RESPONSE_BYTES,
+          return gatewayFailure("upstream_response_too_large", "Upstream response too large", {
+            statusCode: status, receivedBytes: total, limitBytes: MAX_UPSTREAM_RESPONSE_BYTES,
           });
-          return gatewayFailure("upstream_response_too_large", "Upstream response too large");
         }
         chunks.push(value);
       }
@@ -426,12 +438,15 @@ async function proxyRequest(c: Context, settings: GasFreeProxySettings | null): 
     }
     return response;
   } catch (err) {
-    logger.warn("GasFree open proxy upstream response read error", {
-      status,
-      contentEncoding: upstreamResp.headers.get("content-encoding") ?? null,
-      err: errorText(String(err), requestSecrets(submitPayload())),
-    });
-    return gatewayFailure("upstream_response_read_failed", "Upstream response could not be read");
+    const payload = submitPayload();
+    const secrets = requestSecrets(payload);
+    return gatewayFailure("upstream_response_read_failed", "Upstream response could not be read", {
+      ...upstreamException(err, secrets),
+      statusCode: status,
+      declaredBytes: Number.isFinite(declaredBytes) && declaredBytes >= 0 ? declaredBytes : undefined,
+      receivedBytes: total,
+      contentEncoding: errorText(upstreamResp.headers.get("content-encoding"), secrets),
+    }, payload);
   }
 }
 
