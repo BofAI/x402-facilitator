@@ -205,7 +205,7 @@ describe("GasFree HTTP error metrics and logs", () => {
     [503, "5xx"],
   ] as const)("uses the same labels for an upstream %i response and its log", async (statusCode, status) => {
     const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
-    const upstreamBody = { code: 10102, message: "upstream response detail" };
+    const upstreamBody = { code: 10102, reason: "request_rejected", message: "GasFree rejected the request" };
     const { app } = appWith(BOTH_NETWORKS, Response.json(upstreamBody, { status: statusCode }), metricsMiddleware);
     const response = await app.request("/mainnet/api/v1/config/provider/all?trace=private-query", {
       headers: { "X-Request-ID": "gasfree-request-1", Authorization: "Bearer private-auth" },
@@ -217,8 +217,48 @@ describe("GasFree HTTP error metrics and logs", () => {
     expect(warn).toHaveBeenCalledExactlyOnceWith("GasFree HTTP request failed", {
       method: "GET", handler: "/mainnet/*", status, statusCode, source: "upstream",
       errorCode: 10102, requestId: "gasfree-request-1", durationMs: expect.any(Number),
+      errorReason: "request_rejected", errorMessage: "GasFree rejected the request",
+      request: { path: "/mainnet/api/v1/config/provider/all", queryKeys: ["trace"] },
     });
-    expect(JSON.stringify(warn.mock.calls)).not.toMatch(/private-query|private-auth|upstream response detail/);
+    expect(JSON.stringify(warn.mock.calls)).not.toMatch(/private-query|private-auth/);
+  });
+
+  it("records GasFree submit fields and redacts credentials and signatures echoed by upstream", async () => {
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const submit = {
+      user: "TJRabPrwbZy45sbavfcjinPJC18kjpRTv8",
+      value: "1000000", maxFee: "100", nonce: 5, deadline: 1796285000, version: 1,
+      requestId: "x402-submit-1", sig: "signed-transfer-sentinel", privateKey: "body-private-key",
+    };
+    const body = JSON.stringify(submit);
+    const upstreamBody = {
+      code: 123,
+      reason: "INVALID_SIGNATURE",
+      message: "Signature mismatch: signed-transfer-sentinel; API key mainnet-key; Bearer user-auth-sentinel; query-token-sentinel",
+      data: { privateKey: "upstream-private-key" },
+    };
+    const { app, fetchMock } = appWith(BOTH_NETWORKS, Response.json(upstreamBody, { status: 400 }), metricsMiddleware);
+    const response = await app.request("/mainnet/api/v1/gasfree/submit?token=query-token-sentinel", {
+      method: "POST", body,
+      headers: { Authorization: "Bearer user-auth-sentinel", "Content-Length": String(Buffer.byteLength(body)) },
+    });
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual(upstreamBody);
+    expect(Buffer.from(fetchMock.mock.calls[0][1].body).toString()).toBe(body);
+    expect(warn).toHaveBeenCalledExactlyOnceWith("GasFree HTTP request failed", expect.objectContaining({
+      errorCode: 123, errorReason: "INVALID_SIGNATURE", errorMessage: expect.stringContaining("Signature mismatch"),
+      request: {
+        path: "/mainnet/api/v1/gasfree/submit", queryKeys: ["token"], contentLength: Buffer.byteLength(body),
+        body: {
+          user: submit.user, value: submit.value, maxFee: submit.maxFee, nonce: submit.nonce,
+          deadline: submit.deadline, version: submit.version, requestId: submit.requestId,
+        },
+      },
+    }));
+    expect(JSON.stringify(warn.mock.calls)).not.toMatch(
+      /signed-transfer-sentinel|mainnet-key|user-auth-sentinel|body-private-key|query-token-sentinel|upstream-private-key/,
+    );
   });
 
   it("logs a locally rejected route under the same 4xx metric without calling upstream", async () => {
@@ -232,6 +272,8 @@ describe("GasFree HTTP error metrics and logs", () => {
     expect(warn).toHaveBeenCalledExactlyOnceWith("GasFree HTTP request failed", expect.objectContaining({
       method: "GET", handler: "/nile/*", status: "4xx", statusCode: 404,
       source: "proxy", errorCode: "route_not_found",
+      errorMessage: "Unsupported GasFree method or path",
+      request: { path: "/nile/unsupported-path", queryKeys: [] },
     }));
   });
 
@@ -244,8 +286,23 @@ describe("GasFree HTTP error metrics and logs", () => {
     expect(await response.text()).toBe("payload too large");
     expect(warn).toHaveBeenCalledExactlyOnceWith("GasFree HTTP request failed", expect.objectContaining({
       handler: "/nile/*", status: "4xx", statusCode: 413, source: "upstream",
+      errorMessage: "payload too large",
     }));
     expect(warn.mock.calls[0][1]?.errorCode).toBeUndefined();
+  });
+
+  it("uses the HTTP status for upstream HTML errors", async () => {
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const upstreamBody = "<html>Internal error page</html>";
+    const upstream = new Response(upstreamBody, { status: 503, headers: { "Content-Type": "text/html" } });
+    const { app } = appWith(BOTH_NETWORKS, upstream, metricsMiddleware);
+    const response = await app.request("/nile/api/v1/config/token/all");
+
+    expect(await response.text()).toBe(upstreamBody);
+    expect(warn).toHaveBeenCalledExactlyOnceWith("GasFree HTTP request failed", expect.objectContaining({
+      statusCode: 503, source: "upstream", errorMessage: "Service Unavailable",
+    }));
+    expect(JSON.stringify(warn.mock.calls)).not.toContain(upstreamBody);
   });
 
   it("attributes a body limit rejection to the matched GasFree route before forwarding", async () => {
@@ -261,6 +318,8 @@ describe("GasFree HTTP error metrics and logs", () => {
     expect(warn).toHaveBeenCalledExactlyOnceWith("GasFree HTTP request failed", expect.objectContaining({
       method: "POST", handler: "/nile/*", status: "4xx", statusCode: 413,
       source: "middleware", errorCode: "body_too_large",
+      errorMessage: "Request body too large",
+      request: { path: "/nile/api/v1/gasfree/submit", queryKeys: [], contentLength: 2 },
     }));
   });
 

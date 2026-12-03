@@ -14,6 +14,7 @@
  * (should_group_status_codes=True) and untemplated routes report handler="none"
  * (should_group_untemplated=True).
  */
+import { STATUS_CODES } from "node:http";
 import { collectDefaultMetrics, Counter, Histogram, Summary, Registry } from "prom-client";
 import type { Context, MiddlewareHandler } from "hono";
 import { logger } from "./logger.js";
@@ -95,11 +96,27 @@ export const metricsMiddleware: MiddlewareHandler = async (c, next) => {
     if (isError && GASFREE_ROUTE.test(handler)) {
       const failure = c.get("gasFreeFailure");
       const requestId = c.req.header("x-request-id");
+      const bodyTooLarge = !failure && statusCode === 413;
+      const url = new URL(c.req.url);
+      const queryKeys = new Set<string>();
+      for (const key of url.searchParams.keys()) {
+        if (/^[A-Za-z][A-Za-z0-9_.-]{0,31}$/.test(key)) queryKeys.add(key);
+        if (queryKeys.size === 16) break;
+      }
+      const contentLength = Number(c.req.header("content-length") ?? NaN);
       logger.warn("GasFree HTTP request failed", {
         ...labels,
         statusCode,
         source: failure?.source ?? "middleware",
-        errorCode: failure ? failure.errorCode : statusCode === 413 ? "body_too_large" : undefined,
+        errorCode: failure?.errorCode ?? (bodyTooLarge ? "body_too_large" : undefined),
+        errorReason: failure?.errorReason,
+        errorMessage: failure?.errorMessage ?? (bodyTooLarge ? "Request body too large" : STATUS_CODES[statusCode]),
+        request: {
+          path: url.pathname.slice(0, 512),
+          queryKeys: [...queryKeys],
+          ...(Number.isSafeInteger(contentLength) && contentLength >= 0 ? { contentLength } : {}),
+          body: failure?.requestBody,
+        },
         durationMs: seconds * 1000,
         ...(requestId && /^[a-zA-Z0-9_-]{1,80}$/.test(requestId) ? { requestId } : {}),
       });
