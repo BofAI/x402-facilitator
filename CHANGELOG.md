@@ -42,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - Limit GasFree proxy signing and forwarding to supported business methods and paths. Reject upstream redirects.
+- Use the patched `ws` 8.23.1 dependency to address GHSA-37g9-w4hg-h9qr.
 - Pin Zod 4.6.6 across the dependency tree to reject oversized constrained
   collections before parsing elements, addressing GHSA-mrhx-c7xc-m3w5.
 - Pin Docker and CI to Node.js 24.22.1 for the SDK runtime floor and October 2026 security fixes.
