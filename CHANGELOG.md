@@ -7,28 +7,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.6] - 2026-12-03
+
 ### Added
 
-- Require a dedicated read-only DevCenter PostgreSQL connection for API key reads. Provision the `devcenter-url` 1Password field referenced by each built-in environment config before deploying.
-- Resolve the dev and prod Nile sponsoring Owner addresses from each environment's `sponsoring/owner` 1Password field at startup.
 - Log GasFree proxy failures with the Prometheus route and status labels, a request ID, and redacted upstream diagnostics. Attribute request body limit rejections to the matched GasFree route.
+
+## [2.3.5] - 2026-12-02
 
 ### Changed
 
-- Use 1Password Connect in production. Inject `OP_CONNECT_HOST` and `OP_CONNECT_TOKEN` with access to the production vault.
+- Upgrade the TRON SDK and resource extension to 2.1.6. TRON batch refund settlements require a receiver-authorizer signature in the request.
 
-- Update the Node.js runtime pin to 24.22.2 and refresh runtime and development dependencies, including 1Password SDK 0.5, ioredis 6, TypeScript 6, and Vitest 5.
-- Upgrade the Hono Node server to 2.1.6 and the lint toolchain’s minimatch to 11.0.5 to address dependency advisories.
+### Security
+
+- Limit GasFree proxy signing and forwarding to supported business methods and paths. Reject upstream redirects.
+- Upgrade the transitive WebSocket dependency to ws 8.23.1 for GHSA-37g9-w4hg-h9qr.
+
+## [2.3.4] - 2026-11-26
+
+### Changed
+
+- Upgrade the TRON SDK and resource extension to 2.1.5 and official x402 Core, EVM, and extensions to 2.32.0.
+- Preserve existing HTTP error codes, retry headers, and settlement-record behavior for Permit2 preflight failures.
+- Preserve hex-encoded EIP-3009 authorization values for EVM Exact and the `invalid_payload` error on both verification and settlement, including persisted settlement failures.
+- Accept legacy hex-encoded EVM Exact Permit2 authorization integers in verification and settlement and preserve the submitted nonce for settlement lookups.
+- Preserve settlement records when optional addresses or other metadata exceed PostgreSQL column limits. Record those values as NULL and extract batch payer identity from the channel.
+- Use the published stable Agent Wallet 3.0.0 release.
+
+### Security
+
+- Pass PR branch names and audit report paths to the audit workflow as data.
+- Update the image's npm to 11.21.3 for patched bundled dependencies and require the patched Debian PAM package.
+- Use a minimal Debian 13 runtime that omits gzip, `libacl1`, `ncurses-bin`, and `util-linux` and includes the patched `zlib1g` package.
+- Remove the system OpenSSL package from the runtime image to address CVE-2026-107494 and CVE-2026-124709. Node continues to provide TLS through its embedded OpenSSL.
+
+## [2.3.3] - 2026-11-24
+
+### Changed
 
 - Upgrade the published TRON SDK and resource extension to 2.1.4 and align on TronWeb 6.5.2.
-- Upgrade the TRON SDK and resource extension to 2.1.5 with official x402 Core 2.32.0. Preserve existing HTTP error codes, retry headers, and settlement-record behavior for Permit2 preflight failures.
-- Upgrade the TRON SDK and resource extension to 2.1.6. TRON batch refund settlements require a receiver-authorizer signature in the request.
-- Preserve hex-encoded EIP-3009 authorization values for EVM Exact and the `invalid_payload` error on both verification and settlement, including persisted settlement failures.
 - Reject invalid TRON Exact assets, zero amounts, and unsupported USDT transfer methods before settlement. The updated TronWeb adapter accepts 20-byte hex asset addresses for contract reads.
+
+## [2.3.2] - 2026-11-13
+
+### Changed
+
+- Require a dedicated read-only DevCenter PostgreSQL connection for API key reads. Set the `psql/devcenter-url` field in the dev and prod 1Password vaults before deployment.
+- Load the Nile sponsoring Owner through `onepassword.sponsoring_owner` in the built-in configs. Set `sponsoring/owner` in each environment's vault.
+- Refuse startup when the first DevCenter key read fails. During an outage, API key authentication uses the last successful snapshot for up to three refresh intervals and returns HTTP 503 for keyed requests after expiry.
+- Load the configured wallet-cli password at startup through 1Password and cache it in memory for the process lifetime. Fail startup if the password cannot be read. Pass each signing lease through stdin and exclude 1Password environment variables from wallet-cli. Restart Facilitator to reload a changed password.
+
+## [2.3.1] - 2026-11-10
+
+### Changed
+
+- Upgrade the Boa TRON SDK and resource extension to 2.1.2 and use a single TronWeb 6.5.1 installation.
+- Update the Node.js runtime used by Docker and CI to 24.22.2 and refresh the runtime and development dependencies.
+- Use 1Password Connect in production. Set `OP_CONNECT_HOST` and `OP_CONNECT_TOKEN` at runtime with read access to the production vault.
+
+### Security
+
+- Update Hono Node Server to 2.1.6, Axios to 1.21.1, follow-redirects to 1.16.3, Zod to 4.6.7, and the lint toolchain's minimatch to 11.0.5.
+
+## [2.3.0] - 2026-11-03
+
+### Changed
+
+- Pin published TRON SDK and resource extension 2.1.1 with official x402 2.29.0.
 - Release fresh EVM nonce reservations after explicit insufficient-funds, fee-cap, or transaction-underpriced node rejections.
 - Retain unmined signed transactions per nonce and rebroadcast the original bytes before allocating past a dropped transaction; keep recovery failures blocked until the original is accepted or its nonce is mined.
 - Align compatibility assertions with Core 2.29 verification hooks and EVM invalid-payload errors.
-- Refresh TronWeb dependencies within their existing major versions, including Axios 1.21.1 and follow-redirects 1.16.3.
+- Refresh follow-redirects to 1.16.2 in the lockfile.
 
 - Support Agent Wallet 3.1.0-beta.1 with its native Zod 4 dependency, retaining
   wallet-backed EVM/TRON transaction signing and restricted Resource Owner signing.
@@ -41,8 +91,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- Limit GasFree proxy signing and forwarding to supported business methods and paths. Reject upstream redirects.
-- Use the patched `ws` 8.23.1 dependency to address GHSA-37g9-w4hg-h9qr.
 - Pin Zod 4.6.6 across the dependency tree to reject oversized constrained
   collections before parsing elements, addressing GHSA-mrhx-c7xc-m3w5.
 - Pin Docker and CI to Node.js 24.22.1 for the SDK runtime floor and October 2026 security fixes.
