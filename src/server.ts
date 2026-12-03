@@ -43,6 +43,7 @@ import { sponsoringForNetwork } from "./sponsoring/services.js";
 import { permit2Identity, Permit2ReplayError, permit2ReplayReason, withPermit2SettlementLock } from "./permit2-replay.js";
 
 export interface AppDeps {
+  buildInfo?: { version: string; revision?: string };
   sponsoring?: readonly SponsoringService[];
   /** Dynamic rate-limit tiers for /settle. */
   rateLimit: { authenticated: string; anonymous: string };
@@ -228,6 +229,14 @@ const requirePaymentLookupAuthCache = requireFreshApiKeyCache((c) =>
 export function createApp(facilitator: x402Facilitator, deps: AppDeps): Hono<{ Variables: AuthVars }> {
   const app = new Hono<{ Variables: AuthVars }>();
 
+  const { buildInfo } = deps;
+  if (buildInfo) {
+    app.use("*", async (c, next) => {
+      await next();
+      c.header("X-Facilitator-Version", buildInfo.version);
+      c.header("X-Facilitator-Revision", buildInfo.revision);
+    });
+  }
   app.use("*", metricsMiddleware);
   app.use("*", cors({ origin: "*", allowMethods: ["*"], allowHeaders: ["*"], credentials: false }));
   app.use("*", authMiddleware);
