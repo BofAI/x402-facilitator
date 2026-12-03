@@ -16,6 +16,7 @@
  */
 import { collectDefaultMetrics, Counter, Histogram, Summary, Registry } from "prom-client";
 import type { Context, MiddlewareHandler } from "hono";
+import { logger } from "./logger.js";
 
 export const registry = new Registry();
 collectDefaultMetrics({ register: registry });
@@ -64,6 +65,8 @@ const httpRequestDuration = new Histogram({
   registers: [registry],
 });
 
+const GASFREE_ROUTE = /^\/(?:mainnet|nile)(?:\/\*)?$/;
+
 /**
  * Middleware recording the instrumentator default metrics. Uses the matched
  * route to bound label cardinality; untemplated/unmatched requests report
@@ -75,13 +78,32 @@ export const metricsMiddleware: MiddlewareHandler = async (c, next) => {
     await next();
   } finally {
     const routePath = c.req.routePath;
-    const handler = routePath && routePath !== "/*" ? routePath : "none";
+    const statusCode = c.res.status;
+    const isError = statusCode >= 400 && statusCode < 600;
+    let handler = routePath && routePath !== "/*" ? routePath : "none";
+    // Middleware may reject the request before the matched GasFree handler runs.
+    if (isError && handler === "none") {
+      handler = c.req.matchedRoutes.find(({ path }) => GASFREE_ROUTE.test(path))?.path ?? "none";
+    }
     const method = c.req.method;
     // Group status codes into "Nxx" (mirrors should_group_status_codes).
-    const status = `${String(c.res.status)[0]}xx`;
+    const status = `${String(statusCode)[0]}xx`;
     const seconds = Number(process.hrtime.bigint() - start) / 1e9;
 
-    httpRequestsTotal.inc({ method, status, handler });
+    const labels = { method, status, handler };
+    httpRequestsTotal.inc(labels);
+    if (isError && GASFREE_ROUTE.test(handler)) {
+      const failure = c.get("gasFreeFailure");
+      const requestId = c.req.header("x-request-id");
+      logger.warn("GasFree HTTP request failed", {
+        ...labels,
+        statusCode,
+        source: failure?.source ?? "middleware",
+        errorCode: failure ? failure.errorCode : statusCode === 413 ? "body_too_large" : undefined,
+        durationMs: seconds * 1000,
+        ...(requestId && /^[a-zA-Z0-9_-]{1,80}$/.test(requestId) ? { requestId } : {}),
+      });
+    }
     httpRequestSizeBytes.observe({ handler }, Number(c.req.header("content-length") ?? 0));
     // Hono JSON responses are streamed and typically omit content-length, so the
     // header-based count was always 0. Read the actual finalized body length via a

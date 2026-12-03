@@ -3,8 +3,11 @@
  */
 import { createHmac } from "node:crypto";
 import { gzipSync } from "node:zlib";
-import { Hono } from "hono";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { Hono, type MiddlewareHandler } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { logger } from "../src/logger.js";
+import { metricsMiddleware, registry } from "../src/metrics.js";
 import {
   generateApiSignature,
   resolveUpstream,
@@ -29,10 +32,11 @@ const BOTH_NETWORKS: GasFreeProxySettings = {
 };
 
 /** Build an app with the proxy registered and a captured fetch mock. */
-function appWith(settings: GasFreeProxySettings, response: Response) {
+function appWith(settings: GasFreeProxySettings, response: Response, ...middleware: MiddlewareHandler[]) {
   const fetchMock = vi.fn(async () => response);
   vi.stubGlobal("fetch", fetchMock);
   const app = new Hono();
+  for (const handler of middleware) app.use("*", handler);
   registerGasFreeProxy(app, () => settings);
   return { app, fetchMock };
 }
@@ -44,7 +48,10 @@ function sentHeaders(fetchMock: ReturnType<typeof vi.fn>): Record<string, string
   return out;
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 describe("generateApiSignature", () => {
   it.each([
@@ -189,6 +196,87 @@ describe("proxy request", () => {
   });
 });
 
+describe("GasFree HTTP error metrics and logs", () => {
+  beforeEach(() => registry.resetMetrics());
+
+  it.each([
+    [401, "4xx"],
+    [429, "4xx"],
+    [503, "5xx"],
+  ] as const)("uses the same labels for an upstream %i response and its log", async (statusCode, status) => {
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const upstreamBody = { code: 10102, message: "upstream response detail" };
+    const { app } = appWith(BOTH_NETWORKS, Response.json(upstreamBody, { status: statusCode }), metricsMiddleware);
+    const response = await app.request("/mainnet/api/v1/config/provider/all?trace=private-query", {
+      headers: { "X-Request-ID": "gasfree-request-1", Authorization: "Bearer private-auth" },
+    });
+
+    expect(response.status).toBe(statusCode);
+    expect(await response.json()).toEqual(upstreamBody);
+    expect(await registry.metrics()).toContain(`http_requests_total{method="GET",status="${status}",handler="/mainnet/*"} 1`);
+    expect(warn).toHaveBeenCalledExactlyOnceWith("GasFree HTTP request failed", {
+      method: "GET", handler: "/mainnet/*", status, statusCode, source: "upstream",
+      errorCode: 10102, requestId: "gasfree-request-1", durationMs: expect.any(Number),
+    });
+    expect(JSON.stringify(warn.mock.calls)).not.toMatch(/private-query|private-auth|upstream response detail/);
+  });
+
+  it("logs a locally rejected route under the same 4xx metric without calling upstream", async () => {
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const { app, fetchMock } = appWith(BOTH_NETWORKS, Response.json({}), metricsMiddleware);
+    const response = await app.request("/nile/unsupported-path");
+
+    expect(response.status).toBe(404);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(await registry.metrics()).toContain('http_requests_total{method="GET",status="4xx",handler="/nile/*"} 1');
+    expect(warn).toHaveBeenCalledExactlyOnceWith("GasFree HTTP request failed", expect.objectContaining({
+      method: "GET", handler: "/nile/*", status: "4xx", statusCode: 404,
+      source: "proxy", errorCode: "route_not_found",
+    }));
+  });
+
+  it("keeps an upstream 413 distinct from a local body limit rejection", async () => {
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const { app } = appWith(BOTH_NETWORKS, new Response("payload too large", { status: 413 }), metricsMiddleware);
+    const response = await app.request("/nile/api/v1/config/token/all");
+
+    expect(response.status).toBe(413);
+    expect(await response.text()).toBe("payload too large");
+    expect(warn).toHaveBeenCalledExactlyOnceWith("GasFree HTTP request failed", expect.objectContaining({
+      handler: "/nile/*", status: "4xx", statusCode: 413, source: "upstream",
+    }));
+    expect(warn.mock.calls[0][1]?.errorCode).toBeUndefined();
+  });
+
+  it("attributes a body limit rejection to the matched GasFree route before forwarding", async () => {
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const { app, fetchMock } = appWith(BOTH_NETWORKS, Response.json({}), metricsMiddleware, bodyLimit({ maxSize: 1 }));
+    const response = await app.request("/nile/api/v1/gasfree/submit", {
+      method: "POST", body: "{}", headers: { "Content-Length": "2" },
+    });
+
+    expect(response.status).toBe(413);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(await registry.metrics()).toContain('http_requests_total{method="POST",status="4xx",handler="/nile/*"} 1');
+    expect(warn).toHaveBeenCalledExactlyOnceWith("GasFree HTTP request failed", expect.objectContaining({
+      method: "POST", handler: "/nile/*", status: "4xx", statusCode: 413,
+      source: "middleware", errorCode: "body_too_large",
+    }));
+  });
+
+  it.each([
+    [200, "2xx", "{}"],
+    [304, "3xx", null],
+  ] as const)("keeps a GasFree %i response out of the error log", async (statusCode, status, body) => {
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const { app } = appWith(BOTH_NETWORKS, new Response(body, { status: statusCode }), metricsMiddleware);
+    const response = await app.request("/mainnet/api/v1/config/token/all");
+
+    expect(response.status).toBe(statusCode);
+    expect(await registry.metrics()).toContain(`http_requests_total{method="GET",status="${status}",handler="/mainnet/*"} 1`);
+    expect(warn).not.toHaveBeenCalled();
+  });
+});
 
 describe("GasFree proxy upstream response read errors (P1-12)", () => {
   function appWithFetch(fetchImpl: () => Promise<Response>) {

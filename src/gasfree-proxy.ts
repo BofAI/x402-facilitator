@@ -9,8 +9,14 @@
  * forwarded — the proxy injects its own ApiKey credentials server-side.
  */
 import { createHmac } from "node:crypto";
-import type { Handler, Hono } from "hono";
+import type { Context, Handler, Hono } from "hono";
 import { logger } from "./logger.js";
+
+declare module "hono" {
+  interface ContextVariableMap {
+    gasFreeFailure?: { source: "proxy" | "upstream"; errorCode?: string | number };
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Settings (port of state.py / lifecycle.py)
@@ -192,6 +198,23 @@ function mergeRequestHeaders(
 const json = (status: number, body: unknown): Response =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
+function proxyFailure(c: Context, status: number, errorCode: string, body: unknown): Response {
+  c.set("gasFreeFailure", { source: "proxy", errorCode });
+  return json(status, body);
+}
+
+// GasFree error envelopes use a numeric code. Keep the upstream message and
+// any other response data out of the request log.
+function upstreamErrorCode(body: Uint8Array): number | undefined {
+  if (body.byteLength === 0 || body.byteLength > 4096) return undefined;
+  try {
+    const code: unknown = JSON.parse(new TextDecoder().decode(body))?.code;
+    return typeof code === "number" && Number.isSafeInteger(code) ? code : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Concatenate Uint8Array chunks into a single buffer. */
 function concatBytes(chunks: Uint8Array[]): Uint8Array {
   let total = 0;
@@ -205,15 +228,16 @@ function concatBytes(chunks: Uint8Array[]): Uint8Array {
   return out;
 }
 
-async function proxyRequest(req: Request, settings: GasFreeProxySettings | null): Promise<Response> {
+async function proxyRequest(c: Context, settings: GasFreeProxySettings | null): Promise<Response> {
   if (settings === null) {
-    return json(503, { detail: "gasfree_open_proxy not initialized" });
+    return proxyFailure(c, 503, "proxy_not_initialized", { detail: "gasfree_open_proxy not initialized" });
   }
 
+  const req = c.req.raw;
   const reqUrl = new URL(req.url);
   const resolved = resolveUpstream(req.method, reqUrl.pathname, settings.upstreamMainnet, settings.upstreamNile);
   if (resolved === null) {
-    return json(404, {
+    return proxyFailure(c, 404, "route_not_found", {
       error: "route_not_found",
       message: "Unsupported GasFree method or path",
     });
@@ -221,7 +245,7 @@ async function proxyRequest(req: Request, settings: GasFreeProxySettings | null)
 
   const creds = resolved.profile === "mainnet" ? settings.mainnetCreds : settings.nileCreds;
   if (creds === null) {
-    return json(503, {
+    return proxyFailure(c, 503, "credentials_not_configured", {
       detail:
         "GasFree API credentials not configured for this environment (tron:mainnet or tron:nile)",
     });
@@ -254,7 +278,7 @@ async function proxyRequest(req: Request, settings: GasFreeProxySettings | null)
   } catch (err) {
     const timedOut = err instanceof Error && err.name === "TimeoutError";
     logger.warn("GasFree open proxy upstream error", { err: String(err), timedOut });
-    return json(502, {
+    return proxyFailure(c, 502, timedOut ? "upstream_timeout" : "upstream_request_failed", {
       code: "bad_gateway",
       message: timedOut ? "Upstream request timed out" : "Upstream request failed",
     });
@@ -275,7 +299,10 @@ async function proxyRequest(req: Request, settings: GasFreeProxySettings | null)
         bytes: declaredBytes,
         limit: MAX_UPSTREAM_CONTENT_LENGTH,
       });
-      return json(502, { code: "bad_gateway", message: "Upstream response too large" });
+      return proxyFailure(c, 502, "upstream_response_too_large", {
+        code: "bad_gateway",
+        message: "Upstream response too large",
+      });
     }
   }
 
@@ -303,7 +330,10 @@ async function proxyRequest(req: Request, settings: GasFreeProxySettings | null)
             bytes: total,
             limit: MAX_UPSTREAM_RESPONSE_BYTES,
           });
-          return json(502, { code: "bad_gateway", message: "Upstream response too large" });
+          return proxyFailure(c, 502, "upstream_response_too_large", {
+            code: "bad_gateway",
+            message: "Upstream response too large",
+          });
         }
         chunks.push(value);
       }
@@ -314,14 +344,21 @@ async function proxyRequest(req: Request, settings: GasFreeProxySettings | null)
     upstreamResp.headers.forEach((value, key) => {
       if (!RESPONSE_STRIP_NAMES.has(key.toLowerCase())) outHeaders.append(key, value);
     });
-    return new Response(bodyless ? null : respBody, { status, headers: outHeaders });
+    const response = new Response(bodyless ? null : respBody, { status, headers: outHeaders });
+    if (status >= 400 && status < 600) {
+      c.set("gasFreeFailure", { source: "upstream", errorCode: upstreamErrorCode(respBody) });
+    }
+    return response;
   } catch (err) {
     logger.warn("GasFree open proxy upstream response read error", {
       status,
       contentEncoding: upstreamResp.headers.get("content-encoding") ?? null,
       err: String(err),
     });
-    return json(502, { code: "bad_gateway", message: "Upstream response could not be read" });
+    return proxyFailure(c, 502, "upstream_response_read_failed", {
+      code: "bad_gateway",
+      message: "Upstream response could not be read",
+    });
   }
 }
 
@@ -332,7 +369,7 @@ async function proxyRequest(req: Request, settings: GasFreeProxySettings | null)
  * @param getSettings - Returns current proxy settings (resolved at startup), or null if uninitialized.
  */
 export function registerGasFreeProxy(app: Hono, getSettings: () => GasFreeProxySettings | null): void {
-  const handler: Handler = (c) => proxyRequest(c.req.raw, getSettings());
+  const handler: Handler = (c) => proxyRequest(c, getSettings());
   for (const prefix of ["/mainnet", "/nile"]) {
     app.all(prefix, handler);
     app.all(`${prefix}/*`, handler);
