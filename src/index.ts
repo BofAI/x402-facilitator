@@ -7,6 +7,7 @@
  * everything createApp / buildFacilitator need, so index.ts only wires the
  * HTTP servers and the shutdown handler.
  */
+import { createRequire } from "node:module";
 import { serve, type ServerType } from "@hono/node-server";
 import { Hono } from "hono";
 import { getWalletCliPasswordSource, loadConfig } from "./config.js";
@@ -24,6 +25,12 @@ import { requireCanonicalNetwork } from "./network.js";
 import { CachedWalletPassword, walletCliDependencies } from "./wallet-cli-password.js";
 
 async function main(): Promise<void> {
+  const { version } = createRequire(import.meta.url)("../package.json") as { version: string };
+  const revision = process.env.FACILITATOR_BUILD_REVISION;
+  const buildInfo = {
+    version,
+    ...(/^[a-f0-9]{40}$/.test(revision ?? "") ? { revision } : {}),
+  };
   const cfg = loadConfig();
   const readWalletPassword = getWalletCliPasswordSource(cfg);
   const rt = await buildRuntimeConfig(cfg);
@@ -43,9 +50,10 @@ async function main(): Promise<void> {
     walletDependencies,
     sponsoring,
   });
-  logger.info("Facilitator initialized", { networks: Object.keys(cfg.facilitator.networks ?? {}) });
+  logger.info("Facilitator initialized", { ...buildInfo, networks: Object.keys(cfg.facilitator.networks ?? {}) });
 
   const app = createApp(facilitator, {
+    buildInfo,
     rateLimit: rt.rateLimit,
     gasfreeSettings: () => rt.gasfreeSettings,
     metricsOnMainPort: rt.metricsOnMainPort,

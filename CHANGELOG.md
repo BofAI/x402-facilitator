@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.6] - 2026-12-03
+
+### Added
+
+- Log GasFree proxy failures with the Prometheus route and status labels, a request ID, and redacted upstream diagnostics. Attribute request body limit rejections to the matched GasFree route.
+- Report the serving build in startup logs and HTTP response headers. Publish TN images under the candidate tag as well as the rolling `dev` tag.
+
 ## [2.3.5] - 2026-12-02
 
 ### Changed

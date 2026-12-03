@@ -63,6 +63,9 @@ COPY --from=build /app/dist ./dist
 COPY config/facilitator.config.dev.yaml ./config/facilitator.config.dev.yaml
 COPY config/facilitator.config.prod.yaml ./config/facilitator.config.prod.yaml
 
+ARG FACILITATOR_BUILD_REVISION
+ENV FACILITATOR_BUILD_REVISION=${FACILITATOR_BUILD_REVISION}
+
 USER ec2-user
 
 # 8001: HTTP API, 9001: metrics/monitoring (config monitoring.port)
