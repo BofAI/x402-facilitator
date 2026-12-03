@@ -86,4 +86,33 @@ describe("createApp body limit", () => {
     const res = await app.request("/supported", { method: "GET" });
     expect(res.status).toBe(200);
   });
+
+  it("identifies the serving build on both API and GasFree responses", async () => {
+    const revision = "a".repeat(40);
+    const credentials = { key: "gasfree-test-key", secret: "gasfree-test-secret" };
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ code: 200 }, {
+      headers: { "X-Facilitator-Version": "upstream", "X-Facilitator-Revision": "upstream" },
+    }));
+    const app = createApp(fakeFacilitator() as unknown as Hono, buildDeps({
+      buildInfo: { version: "2.3.6-rc.1", revision },
+      gasfreeSettings: () => ({
+        mainnetCreds: credentials,
+        nileCreds: credentials,
+        upstreamMainnet: "https://mainnet.invalid",
+        upstreamNile: "https://nile.invalid",
+      }),
+    }));
+
+    const supported = await app.request("/supported");
+    const forwarded = await app.request("/nile/api/v1/config/token/all");
+    const rejected = await app.request("/nile/api/v1/log-check-unsupported");
+    expect(supported.status).toBe(200);
+    expect(forwarded.status).toBe(200);
+    expect(rejected.status).toBe(404);
+    expect(await rejected.json()).toMatchObject({ error: "route_not_found" });
+    for (const response of [supported, forwarded, rejected]) {
+      expect(response.headers.get("X-Facilitator-Version")).toBe("2.3.6-rc.1");
+      expect(response.headers.get("X-Facilitator-Revision")).toBe(revision);
+    }
+  });
 });

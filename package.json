@@ -1,6 +1,6 @@
 {
   "name": "x402-facilitator",
-  "version": "2.2.2",
+  "version": "2.3.6",
   "description": "x402 Facilitator service (TypeScript, @bankofai/x402-* ecosystem)",
   "type": "module",
   "private": true,
@@ -13,14 +13,14 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
-    "test:postgres": "SPONSORING_REQUIRE_POSTGRES=1 vitest run test/sponsoring-postgres.test.ts test/sponsoring-service-postgres.test.ts",
+    "test:postgres": "SPONSORING_REQUIRE_POSTGRES=1 vitest run test/settlement-postgres.test.ts test/sponsoring-postgres.test.ts test/sponsoring-service-postgres.test.ts",
     "test:watch": "vitest",
     "lint": "eslint .",
     "test:gateway": "npm run build && node --test test/gateway-integration.mjs"
   },
   "dependencies": {
     "@1password/sdk": "^0.5.0",
-    "@bankofai/agent-wallet": "3.1.0-beta.1",
+    "@bankofai/agent-wallet": "3.0.0",
     "@bankofai/x402-tron": "2.1.6",
     "@bankofai/x402-tron-extensions": "2.1.6",
     "@hono/node-server": "^2.1.6",
