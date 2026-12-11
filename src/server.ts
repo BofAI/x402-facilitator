@@ -41,6 +41,7 @@ import { sponsoringAccessError } from "./sponsoring/access.js";
 import type { SponsoringService } from "./sponsoring/service.js";
 import { sponsoringForNetwork } from "./sponsoring/services.js";
 import { permit2Identity, Permit2ReplayError, permit2ReplayReason, withPermit2SettlementLock } from "./permit2-replay.js";
+import { preserveWalletCliRefundBusy, WalletCliBusyError } from "./wallet-cli-process-limit.js";
 
 export interface AppDeps {
   buildInfo?: { version: string; revision?: string };
@@ -300,6 +301,10 @@ export function createApp(facilitator: x402Facilitator, deps: AppDeps): Hono<{ V
       }
       return c.json(result);
     } catch (err) {
+      if (err instanceof WalletCliBusyError) {
+        c.header("Retry-After", "15");
+        return c.json({ isValid: false, invalidReason: "wallet_cli_busy" }, 503);
+      }
       logger.error("verify error", { err: String(err) });
       return c.json({ isValid: false, invalidReason: "internal_error" }, 500);
     }
@@ -341,25 +346,37 @@ export function createApp(facilitator: x402Facilitator, deps: AppDeps): Hono<{ V
 
     let result;
     try {
+      const settle = () => facilitator.settle(sdkPayload, paymentRequirements);
       const identity = permit2Identity(paymentPayload, paymentRequirements);
       if (identity) {
         let pool;
         try { pool = getPermit2LockPool(); }
         catch { throw new Permit2ReplayError("permit2_storage_unavailable"); }
-        result = await withPermit2SettlementLock(pool, identity,
-          () => facilitator.settle(sdkPayload, paymentRequirements));
+        result = await withPermit2SettlementLock(pool, identity, settle);
+      } else if (network.startsWith("eip155:") && scheme === "batch-settlement" && sdkPayload.payload.type === "refund") {
+        result = await preserveWalletCliRefundBusy(settle);
       } else {
-        result = await facilitator.settle(sdkPayload, paymentRequirements);
+        result = await settle();
       }
     } catch (err) {
       const response = permit2FailureResponse(c, permit2ReplayReason(err), network);
       if (response) return response;
+      if (err instanceof WalletCliBusyError) {
+        c.header("Retry-After", "15");
+        return c.json({ success: false, network, transaction: "", errorReason: "wallet_cli_busy" }, 503);
+      }
       logger.error("settle error", { err: String(err), network, nonce });
       return c.json({ success: false, errorReason: "internal_error" }, 500);
     }
 
     if (!result.success && isMalformedEvmExact(requirements, result.errorReason)) {
       result = { ...result, errorReason: "invalid_payload" };
+    }
+    const tronStoreUnavailable = !result.success && network.startsWith("tron:") &&
+      result.errorReason === "settlement_store_unavailable";
+    if (tronStoreUnavailable) {
+      c.header("Retry-After", "15");
+      if (!result.transaction && !result.extra?.gasfreeTraceId) return c.json(result, 503);
     }
     // A preflight abort has no settlement to record. Keep failures with a
     // transaction hash on the regular audit path.
@@ -403,7 +420,7 @@ export function createApp(facilitator: x402Facilitator, deps: AppDeps): Hono<{ V
       c.header("Retry-After", "15");
       return c.json(result, 503);
     }
-    return c.json(result);
+    return c.json(result, tronStoreUnavailable ? 503 : 200);
   });
 
   // Lookup by settlement tx hash.

@@ -10,10 +10,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { x402Facilitator } from "@x402/core/facilitator";
 import { ExactEvmScheme } from "@x402/evm/exact/facilitator";
+import { BatchSettlementEvmScheme } from "@x402/evm/batch-settlement/facilitator";
+import { encodeAbiParameters } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { createApp, type AppDeps } from "../src/server.js";
 import { refreshApiKeysCache } from "../src/auth.js";
 import { resetRateLimitState } from "../src/rate-limit.js";
+import { WalletCliBusyError } from "../src/wallet-cli-process-limit.js";
 
 function buildDeps(): AppDeps {
   return {
@@ -103,6 +106,94 @@ describe("createApp /settle integration (P2-04)", () => {
   function makeApp(facilitator: unknown) {
     return createApp(facilitator as unknown as Hono, buildDeps());
   }
+
+  it("returns a retryable result when the EVM Batch authorizer cannot get a Wallet CLI slot", async () => {
+    const requirements = { ...V2_REQ, scheme: "batch-settlement" };
+    const app = makeApp({ settle: async () => { throw new WalletCliBusyError("queue_full"); } });
+    const response = await app.request("/settle", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        paymentPayload: { x402Version: 2, accepted: requirements, payload: {} },
+        paymentRequirements: requirements,
+      }),
+    });
+    expect(response.status).toBe(503);
+    expect(response.headers.get("Retry-After")).toBe("15");
+    expect(await response.json()).toEqual({
+      success: false, network: requirements.network, transaction: "", errorReason: "wallet_cli_busy",
+    });
+    expect(saveCallCount).toBe(0);
+  });
+
+  it.each([true, false])("handles an EVM Batch refund error with wallet admission rejection=%s", async busy => {
+    const requirements = { ...evmRequirements, scheme: "batch-settlement", amount: "0", maxTimeoutSeconds: 0 };
+    const payer = "0x1111111111111111111111111111111111111111";
+    const address = "0x4444444444444444444444444444444444444444";
+    const writeContract = vi.fn(async () => evmTxHash);
+    const signTypedData = vi.fn(async () => {
+      throw busy ? new WalletCliBusyError("queue_full") : new Error("wallet_cli_busy");
+    });
+    const scheme = new BatchSettlementEvmScheme({
+      getAddresses: () => [address],
+      getCode: async () => "0x01",
+      readContract: async ({ functionName }) => {
+        if (functionName === "tryAggregate") {
+          const uint = { type: "uint256" } as const;
+          return [
+            encodeAbiParameters([uint, uint], [1000n, 0n]),
+            encodeAbiParameters([uint, uint], [0n, 0n]),
+            encodeAbiParameters([uint], [0n]),
+          ].map(returnData => ({ success: true, returnData }));
+        }
+        throw new Error(`Unexpected contract read: ${functionName}`);
+      },
+      verifyTypedData: async () => false,
+      writeContract,
+      sendTransaction: async () => { throw new Error("Unexpected transaction"); },
+      waitForTransactionReceipt: async () => ({ status: "success" }),
+    }, { address, signTypedData });
+    const app = makeApp(new x402Facilitator().register(requirements.network, scheme));
+    const response = await app.request("/settle", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        paymentRequirements: requirements,
+        paymentPayload: { x402Version: 2, accepted: requirements, payload: {
+          type: "refund", amount: "50", refundNonce: "0", claims: [],
+          voucher: { channelId: `0x${"ab".repeat(32)}`, maxClaimableAmount: "0", signature: "0x1234" },
+          channelConfig: {
+            payer, payerAuthorizer: payer, receiver: requirements.payTo, receiverAuthorizer: address,
+            token: requirements.asset, withdrawDelay: 900, salt: `0x${"12".repeat(32)}`,
+          },
+        } },
+      }),
+    });
+    expect(signTypedData).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ primaryType: "Refund" }));
+    expect(writeContract).not.toHaveBeenCalled();
+    expect(response.status).toBe(busy ? 503 : 200);
+    expect(response.headers.get("Retry-After")).toBe(busy ? "15" : null);
+    expect(await response.json()).toMatchObject({
+      success: false, transaction: "", network: requirements.network,
+      errorReason: busy ? "wallet_cli_busy" : "invalid_batch_settlement_evm_refund_transaction_failed",
+    });
+    expect(saveCallCount).toBe(busy ? 0 : 1);
+  });
+
+  it("reports TRON pending storage admission failure as HTTP 503 without recording an unsubmitted payment", async () => {
+    const requirements = { ...V2_REQ, network: "tron:3448148188", scheme: "exact_gasfree" };
+    const result = { success: false, transaction: "", network: requirements.network,
+      errorReason: "settlement_store_unavailable" };
+    const app = makeApp({ settle: async () => result });
+    const response = await app.request("/settle", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        paymentPayload: { x402Version: 2, accepted: requirements, payload: {} },
+        paymentRequirements: requirements,
+      }),
+    });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual(result);
+    expect(saveCallCount).toBe(0);
+  });
 
   const permit2Body = () => ({ ...V2_BODY, paymentPayload: { ...V2_BODY.paymentPayload,
     payload: { permit2Authorization: { from: "0x1111111111111111111111111111111111111111", nonce: "1" } } } });

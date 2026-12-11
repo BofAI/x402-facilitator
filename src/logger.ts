@@ -2,8 +2,9 @@ import type { x402Facilitator } from "@x402/core/facilitator";
 /**
  * Minimal structured logger. Swap for pino/winston in phase 2 if needed.
  */
-import { createWriteStream, mkdirSync, type WriteStream } from "node:fs";
-import { dirname } from "node:path";
+import { Counter } from "prom-client";
+import { LOG_QUEUE_BYTES, RollingLogFile, type LogFileOptions } from "./log-file.js";
+import { registry } from "./metrics-registry.js";
 
 export type Level = "debug" | "info" | "warn" | "error";
 
@@ -11,7 +12,14 @@ const ORDER: Record<Level, number> = { debug: 10, info: 20, warn: 30, error: 40 
 
 let threshold = ORDER.info;
 
-let fileStream: WriteStream | null = null;
+let logFile: RollingLogFile | undefined;
+
+const droppedLines = new Counter({
+  name: "logging_dropped_lines_total",
+  help: "Log lines dropped when an output was unavailable or its queue was full",
+  labelNames: ["sink", "reason"],
+  registers: [registry],
+});
 
 /**
  * Set the minimum log level that will be emitted.
@@ -23,24 +31,37 @@ export function setLogLevel(level: Level): void {
 }
 
 /**
- * Enable file logging: every emitted line is also appended to `path` (the
- * console output is unchanged). Call once at startup. The file name is fixed —
- * the same file is appended to across restarts. Creates parent dirs as needed.
+ * Enable file logging with size-based rotation. The active path is stable
+ * across restarts. Call once at startup.
  *
  * @param path - Destination log file path (resolved by the caller).
+ * @param options - Maximum active file size and archive count.
  */
-export function setLogFile(path: string): void {
-  mkdirSync(dirname(path), { recursive: true });
-  fileStream = createWriteStream(path, { flags: "a" });
+export function setLogFile(path: string, options: LogFileOptions = {}): void {
+  if (logFile) throw new Error("File logging is already configured");
+  logFile = new RollingLogFile(path, options, (reason, count) =>
+    droppedLines.inc({ sink: "file", reason }, count));
+}
+
+export async function closeLogFile(): Promise<void> {
+  const file = logFile;
+  logFile = undefined;
+  await file?.close();
 }
 
 function emit(level: Level, msg: string, meta?: Record<string, unknown>): void {
   if (ORDER[level] < threshold) return;
   const line = { ts: new Date().toISOString(), level, msg, ...(meta ?? {}) };
   const text = JSON.stringify(line);
-  const sink = level === "error" || level === "warn" ? console.error : console.log;
-  sink(text);
-  fileStream?.write(`${text}\n`);
+  const isError = level === "error" || level === "warn";
+  const stream = isError ? process.stderr : process.stdout;
+  const bytes = Buffer.byteLength(text) + 1;
+  if (stream.writableLength + bytes <= LOG_QUEUE_BYTES) {
+    (isError ? console.error : console.log)(text);
+  } else {
+    droppedLines.inc({ sink: isError ? "stderr" : "stdout", reason: "capacity" });
+  }
+  logFile?.append(`${text}\n`, bytes);
 }
 
 export const logger = {

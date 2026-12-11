@@ -348,6 +348,22 @@ provider needs a compatible wallet-cli executable.
 Port `9001` is only
 needed when `monitoring.port` differs from `server.port`.
 
+When file logging is enabled, the active file keeps its configured name and
+rotates before the next line would take it over 50 MiB. Five archives are kept
+by default (`app.log.1` is the newest). Set `logging.max_file_bytes` and
+`logging.max_archives` in a custom YAML file to change the limits. Log collectors
+should follow the active path across renames. Each output queue is limited to
+1 MiB. Monitor `logging_dropped_lines_total` for dropped lines on a slow or
+unavailable output. Normal shutdown allows up to two seconds to drain file logs.
+Configure container stdout/stderr retention through the Docker logging driver.
+
+Each configured TRON network shares 2,048 in-memory settlement slots and admits
+up to 64 concurrent attempts per process. An unresolved record keeps its slot
+and remains available for retry with the original transaction or GasFree trace
+ID. When capacity is exhausted, new payments receive HTTP 503 before submission.
+Monitor `tron_settlement_slots_used` and `tron_settlement_admission_rejections_total`.
+Pending records are process-local and survive only until the process exits.
+
 The built-in dev and prod configs set `onepassword.agent_wallet_password` to
 `wallet/agent_wallet_password` in their respective 1Password vaults. Custom
 configs can select their own reference.
@@ -367,6 +383,14 @@ The password stays cached in memory until Facilitator exits, with no expiration
 or automatic refresh. Restart Facilitator after changing the password. Agent
 Wallet passes a one-use copy to wallet-cli over stdin and disposes of the copy
 after signing. Normal shutdown clears the cached password and outstanding copies.
+
+Each Facilitator process runs one Wallet CLI operation at a time by default
+across all networks and signers. Up to four operations can wait for a slot for
+30 seconds. Overloaded EVM Batch authorizer requests return HTTP 503 and
+`Retry-After`. Increase `wallet_cli.max_concurrent` only after measuring the
+container's memory headroom with real signing load. Monitor
+`wallet_cli_active_operations`, `wallet_cli_queued_operations` and
+`wallet_cli_admission_rejections_total`.
 
 Both `config/facilitator.config.dev.yaml` and
 `config/facilitator.config.prod.yaml` are baked into the image. Select one at

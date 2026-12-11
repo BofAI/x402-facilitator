@@ -23,7 +23,7 @@ import {
   type CanonicalNetwork,
 } from "./network.js";
 import { createReceiptWaiter, withReceiptFallback } from "./evm-receipt.js";
-import { assertPermit2SettlementLease } from "./permit2-replay.js";
+import { assertPermit2SettlementLease, assertTronPermit2SigningAllowed } from "./permit2-replay.js";
 import {
   createFacilitatorEvmSigner,
   createAuthorizerEvmSigner,
@@ -57,9 +57,9 @@ export async function buildTronFacilitatorSigner(canonical: CanonicalNetwork, de
   return createFacilitatorTronSigner({
     getAddress: () => wallet.getAddress(),
     async signTransaction(payload) {
-      assertPermit2SettlementLease();
+      assertTronPermit2SigningAllowed();
       const signed = await wallet.signTransaction(payload);
-      assertPermit2SettlementLease();
+      assertTronPermit2SigningAllowed();
       if (signed.family !== "tron") throw new Error("Expected TRON signed transaction artifact");
       return signed.transaction;
     },

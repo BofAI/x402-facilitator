@@ -3,7 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { resolveWallet, type Eip712Capable } from "@bankofai/agent-wallet";
+import { WalletCliClient } from "@bankofai/agent-wallet/advanced";
 import { afterEach, expect, it, vi } from "vitest";
+import { z } from "zod";
 import { getWalletCliPasswordSource } from "../src/config.js";
 import { CachedWalletPassword, walletCliDependencies } from "../src/wallet-cli-password.js";
 
@@ -179,5 +181,75 @@ it("uses real wallet-cli subprocess plumbing without forwarding 1Password tokens
   } finally {
     cache.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+it("shares one signing slot across networks and rejects work beyond the bounded queue", async () => {
+  const firstDone = Promise.withResolvers<void>();
+  const ran: string[] = [];
+  const run = vi.spyOn(WalletCliClient.prototype, "run").mockImplementation(async args => {
+    ran.push(args[0]);
+    if (args[0] === "first") await firstDone.promise;
+    throw new Error("fixture ended");
+  });
+  const factory = walletCliDependencies().walletCli!.clientFactory!;
+  const tron = factory({ network, purpose: "signing" });
+  const evm = factory({ network: "eip155:84532", purpose: "signing" });
+  const contract = { command: "typed-data.sign", dataSchema: z.unknown(), chain: "none" as const };
+  const first = tron.run(["first"], contract).catch(error => error);
+  const waiting = ["second", "third", "fourth", "fifth"].map(label =>
+    evm.run([label], contract).catch(error => error));
+  const overflow = evm.run(["overflow"], contract).catch(error => error);
+  try {
+    await expect(overflow).resolves.toMatchObject({ message: "wallet_cli_busy" });
+    expect(ran).toEqual(["first"]);
+  } finally {
+    firstDone.resolve();
+    await Promise.all([first, ...waiting]);
+    run.mockRestore();
+  }
+  expect(ran).toEqual(["first", "second", "third", "fourth", "fifth"]);
+});
+
+it("releases a queued call on abort without running the CLI", async () => {
+  const firstDone = Promise.withResolvers<void>();
+  const run = vi.spyOn(WalletCliClient.prototype, "run").mockImplementation(async args => {
+    if (args[0] === "first") await firstDone.promise;
+    throw new Error("fixture ended");
+  });
+  const client = walletCliDependencies().walletCli!.clientFactory!({ network, purpose: "signing" });
+  const contract = { command: "typed-data.sign", dataSchema: z.unknown(), chain: "none" as const };
+  const first = client.run(["first"], contract).catch(error => error);
+  const controller = new AbortController();
+  const cancelled = client.run(["cancelled"], { ...contract, signal: controller.signal }).catch(error => error);
+  controller.abort();
+  try {
+    await expect(cancelled).resolves.toMatchObject({ code: "aborted" });
+    expect(run).toHaveBeenCalledTimes(1);
+  } finally {
+    firstDone.resolve();
+    await first;
+    run.mockRestore();
+  }
+});
+
+it("times out waiting work without starting another process", async () => {
+  vi.useFakeTimers();
+  const firstDone = Promise.withResolvers<void>();
+  const run = vi.spyOn(WalletCliClient.prototype, "run").mockImplementation(async () => {
+    await firstDone.promise;
+    throw new Error("fixture ended");
+  });
+  const client = walletCliDependencies().walletCli!.clientFactory!({ network, purpose: "signing" });
+  const contract = { command: "typed-data.sign", dataSchema: z.unknown(), chain: "none" as const };
+  const first = client.run(["first"], contract).catch(error => error);
+  const waiting = client.run(["waiting"], contract).catch(error => error);
+  try {
+    await vi.advanceTimersByTimeAsync(30_000);
+    await expect(waiting).resolves.toMatchObject({ message: "wallet_cli_busy" });
+    expect(run).toHaveBeenCalledExactlyOnceWith(["first"], contract);
+  } finally {
+    firstDone.resolve();
+    await first;
+    run.mockRestore();
   }
 });
