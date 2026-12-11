@@ -56,7 +56,10 @@ export interface RuntimeConfig {
 /** Stage 1: logging (level + file + SDK logger wiring). */
 export function initLogging(cfg: FacilitatorConfig): void {
   const logFile = logFilePath(cfg);
-  if (logFile) setLogFile(logFile);
+  if (logFile) setLogFile(logFile, {
+    maxFileBytes: cfg.logging?.max_file_bytes,
+    maxArchives: cfg.logging?.max_archives,
+  });
   setLogLevel(logLevel(cfg));
   setLogger(toSdkLogger());
   logger.info("Configuration loaded", logFile ? { logFile } : undefined);

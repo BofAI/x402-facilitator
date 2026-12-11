@@ -16,11 +16,12 @@
  */
 import { randomUUID } from "node:crypto";
 import { STATUS_CODES } from "node:http";
-import { collectDefaultMetrics, Counter, Histogram, Summary, Registry } from "prom-client";
+import { collectDefaultMetrics, Counter, Histogram, Summary } from "prom-client";
 import type { Context, MiddlewareHandler } from "hono";
 import { logger } from "./logger.js";
+import { registry } from "./metrics-registry.js";
 
-export const registry = new Registry();
+export { registry };
 collectDefaultMetrics({ register: registry });
 
 const httpRequestsTotal = new Counter({

@@ -44,6 +44,7 @@ import { logger, attachFacilitatorLogging } from "./logger.js";
 import type { SponsoringService } from "./sponsoring/service.js";
 import { routingSponsoringRuntime, sponsoringForNetwork } from "./sponsoring/services.js";
 import { registerPermit2ReplayGuard } from "./permit2-replay.js";
+import { BoundedTronPendingSettlementStore } from "./tron-pending-settlement.js";
 
 export interface BuildFacilitatorOptions {
   sponsoring?: readonly SponsoringService[];
@@ -71,10 +72,11 @@ interface NetworkSetup {
 async function registerTronNetwork(setup: NetworkSetup, opts: BuildFacilitatorOptions): Promise<void> {
   const { facilitator, network, caip, has } = setup;
   const signer = await buildTronFacilitatorSigner(caip, opts.walletDependencies);
+  const settlementOptions = { pendingSettlementStore: new BoundedTronPendingSettlementStore(caip) };
   registerPermit2ReplayGuard(facilitator, caip, signer);
 
   if (has("exact")) {
-    registerExactTronScheme(facilitator, { signer, networks: caip });
+    registerExactTronScheme(facilitator, { signer, networks: caip, ...settlementOptions });
 
     const gasfreeBase = opts.gasfreeBaseUrlFor(caip);
     if (gasfreeBase) {
@@ -84,6 +86,7 @@ async function registerTronNetwork(setup: NetworkSetup, opts: BuildFacilitatorOp
         signer,
         networks: caip,
         apiBaseUrls: { [caip]: gasfreeBase },
+        ...settlementOptions,
       });
       logger.info("Registered exact + exact_gasfree", { network, gasfreeBase });
     } else {
@@ -93,7 +96,7 @@ async function registerTronNetwork(setup: NetworkSetup, opts: BuildFacilitatorOp
 
   if (has("upto")) {
     // Register the scheme class directly (TRON upto has no register helper).
-    facilitator.register(caip, new UptoTronScheme(signer));
+    facilitator.register(caip, new UptoTronScheme(signer, settlementOptions));
     logger.info("Registered upto (TRON)", { network });
   }
 
@@ -101,7 +104,7 @@ async function registerTronNetwork(setup: NetworkSetup, opts: BuildFacilitatorOp
     // The agent-wallet signs ClaimBatch TIP-712 digests and advertises its
     // address as receiverAuthorizer. Refunds carry the merchant's signatures.
     const authorizerSigner = await buildTronAuthorizerSigner(caip, opts.walletDependencies);
-    facilitator.register(caip, new BatchSettlementTronScheme(signer, authorizerSigner));
+    facilitator.register(caip, new BatchSettlementTronScheme(signer, authorizerSigner, settlementOptions));
     logger.info("Registered batch-settlement (TRON)", {
       network,
       receiverAuthorizer: authorizerSigner.address,

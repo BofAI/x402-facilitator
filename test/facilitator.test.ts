@@ -318,13 +318,14 @@ describe("buildFacilitator", () => {
     expect(gasfreeBaseUrlFor).toHaveBeenCalledWith(TRON_NILE);
     expect(vi.mocked(registerExactTronScheme)).toHaveBeenCalledWith(
       expect.anything(),
-      expect.objectContaining({ networks: TRON_NILE }),
+      expect.objectContaining({ networks: TRON_NILE, pendingSettlementStore: expect.anything() }),
     );
     expect(vi.mocked(registerExactGasFreeTronScheme)).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
         networks: TRON_NILE,
         apiBaseUrls: { [TRON_NILE]: "http://127.0.0.1:8001/nile" },
+        pendingSettlementStore: vi.mocked(registerExactTronScheme).mock.calls[0][1].pendingSettlementStore,
       }),
     );
   });

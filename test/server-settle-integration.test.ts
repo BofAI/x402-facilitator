@@ -14,6 +14,7 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { createApp, type AppDeps } from "../src/server.js";
 import { refreshApiKeysCache } from "../src/auth.js";
 import { resetRateLimitState } from "../src/rate-limit.js";
+import { WalletCliBusyError } from "../src/wallet-cli-process-limit.js";
 
 function buildDeps(): AppDeps {
   return {
@@ -103,6 +104,41 @@ describe("createApp /settle integration (P2-04)", () => {
   function makeApp(facilitator: unknown) {
     return createApp(facilitator as unknown as Hono, buildDeps());
   }
+
+  it("returns a retryable result when the EVM Batch authorizer cannot get a Wallet CLI slot", async () => {
+    const requirements = { ...V2_REQ, scheme: "batch-settlement" };
+    const app = makeApp({ settle: async () => { throw new WalletCliBusyError("queue_full"); } });
+    const response = await app.request("/settle", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        paymentPayload: { x402Version: 2, accepted: requirements, payload: {} },
+        paymentRequirements: requirements,
+      }),
+    });
+    expect(response.status).toBe(503);
+    expect(response.headers.get("Retry-After")).toBe("15");
+    expect(await response.json()).toEqual({
+      success: false, network: requirements.network, transaction: "", errorReason: "wallet_cli_busy",
+    });
+    expect(saveCallCount).toBe(0);
+  });
+
+  it("reports TRON pending storage admission failure as HTTP 503 without recording an unsubmitted payment", async () => {
+    const requirements = { ...V2_REQ, network: "tron:3448148188", scheme: "exact_gasfree" };
+    const result = { success: false, transaction: "", network: requirements.network,
+      errorReason: "settlement_store_unavailable" };
+    const app = makeApp({ settle: async () => result });
+    const response = await app.request("/settle", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        paymentPayload: { x402Version: 2, accepted: requirements, payload: {} },
+        paymentRequirements: requirements,
+      }),
+    });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual(result);
+    expect(saveCallCount).toBe(0);
+  });
 
   const permit2Body = () => ({ ...V2_BODY, paymentPayload: { ...V2_BODY.paymentPayload,
     payload: { permit2Authorization: { from: "0x1111111111111111111111111111111111111111", nonce: "1" } } } });

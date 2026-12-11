@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Share a bounded Wallet CLI queue across networks. Run one signing operation at a time by default and return a retryable HTTP 503 when EVM Batch authorizer requests exceed capacity.
+- Bound TRON pending settlements per network. Preserve the original transaction or GasFree trace for reconciliation and reject new work before submission when capacity is full.
+- Bound log queues under backpressure. Rotate the active file at 50 MiB and keep five archives by default. Export metrics for dropped lines and settlement admission.
+
 ## [2.3.6] - 2026-12-03
 
 ### Added
