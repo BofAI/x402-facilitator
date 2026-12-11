@@ -41,7 +41,7 @@ import { sponsoringAccessError } from "./sponsoring/access.js";
 import type { SponsoringService } from "./sponsoring/service.js";
 import { sponsoringForNetwork } from "./sponsoring/services.js";
 import { permit2Identity, Permit2ReplayError, permit2ReplayReason, withPermit2SettlementLock } from "./permit2-replay.js";
-import { WalletCliBusyError } from "./wallet-cli-process-limit.js";
+import { preserveWalletCliRefundBusy, WalletCliBusyError } from "./wallet-cli-process-limit.js";
 
 export interface AppDeps {
   buildInfo?: { version: string; revision?: string };
@@ -346,15 +346,17 @@ export function createApp(facilitator: x402Facilitator, deps: AppDeps): Hono<{ V
 
     let result;
     try {
+      const settle = () => facilitator.settle(sdkPayload, paymentRequirements);
       const identity = permit2Identity(paymentPayload, paymentRequirements);
       if (identity) {
         let pool;
         try { pool = getPermit2LockPool(); }
         catch { throw new Permit2ReplayError("permit2_storage_unavailable"); }
-        result = await withPermit2SettlementLock(pool, identity,
-          () => facilitator.settle(sdkPayload, paymentRequirements));
+        result = await withPermit2SettlementLock(pool, identity, settle);
+      } else if (network.startsWith("eip155:") && scheme === "batch-settlement" && sdkPayload.payload.type === "refund") {
+        result = await preserveWalletCliRefundBusy(settle);
       } else {
-        result = await facilitator.settle(sdkPayload, paymentRequirements);
+        result = await settle();
       }
     } catch (err) {
       const response = permit2FailureResponse(c, permit2ReplayReason(err), network);

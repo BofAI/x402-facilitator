@@ -4,6 +4,7 @@ import type {
 } from "@bankofai/x402-tron/exact/facilitator";
 import { Counter, Gauge } from "prom-client";
 import { registry } from "./metrics-registry.js";
+import { requireOriginalTronSettlement } from "./permit2-replay.js";
 
 const slotsUsed = new Gauge({
   name: "tron_settlement_slots_used",
@@ -60,6 +61,7 @@ export class BoundedTronPendingSettlementStore implements TronPendingSettlementS
 
   async withLock<T>(key: string, action: () => Promise<T>): Promise<T> {
     let slot = this.slots.get(key);
+    requireOriginalTronSettlement(slot?.record?.transaction);
     if (slot?.active) this.reject("busy");
     if (this.activeAttempts >= this.maxActiveAttempts) this.reject("concurrency");
     if (!slot) {

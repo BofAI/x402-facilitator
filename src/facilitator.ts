@@ -73,7 +73,7 @@ async function registerTronNetwork(setup: NetworkSetup, opts: BuildFacilitatorOp
   const { facilitator, network, caip, has } = setup;
   const signer = await buildTronFacilitatorSigner(caip, opts.walletDependencies);
   const settlementOptions = { pendingSettlementStore: new BoundedTronPendingSettlementStore(caip) };
-  registerPermit2ReplayGuard(facilitator, caip, signer);
+  registerPermit2ReplayGuard(facilitator, caip, signer, { allowTronPendingRecovery: true });
 
   if (has("exact")) {
     registerExactTronScheme(facilitator, { signer, networks: caip, ...settlementOptions });

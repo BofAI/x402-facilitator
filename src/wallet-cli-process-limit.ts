@@ -1,10 +1,13 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { WalletCliExecutionError } from "@bankofai/agent-wallet";
 import { WalletCliClient, type WalletCliClientOptions, type WalletCliRunContract } from "@bankofai/agent-wallet/advanced";
+import type { SettleResponse } from "@x402/core/types";
 import { Counter, Gauge } from "prom-client";
 import { registry } from "./metrics-registry.js";
 
 const MAX_QUEUED = 4;
 const QUEUE_WAIT_MS = 30_000;
+const refundAdmission = new AsyncLocalStorage<{ busy?: WalletCliBusyError }>();
 
 const active = new Gauge({
   name: "wallet_cli_active_operations",
@@ -29,7 +32,21 @@ export class WalletCliBusyError extends Error {
   constructor(reason: "queue_full" | "queue_timeout") {
     super("wallet_cli_busy");
     rejected.inc({ reason });
+    const admission = refundAdmission.getStore();
+    if (admission) admission.busy = this;
   }
+}
+
+/** The EVM SDK wraps refund authorizer failures in a regular settlement result. */
+export async function preserveWalletCliRefundBusy(settle: () => Promise<SettleResponse>): Promise<SettleResponse> {
+  const admission: { busy?: WalletCliBusyError } = {};
+  const result = await refundAdmission.run(admission, settle);
+  if (admission.busy && !result.success && !result.transaction &&
+      result.errorReason === "invalid_batch_settlement_evm_refund_transaction_failed" &&
+      result.errorMessage === admission.busy.message) {
+    throw admission.busy;
+  }
+  return result;
 }
 
 const aborted = () => new WalletCliExecutionError("wallet-cli operation was aborted", "aborted");
