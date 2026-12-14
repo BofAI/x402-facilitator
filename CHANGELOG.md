@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.7] - 2026-12-14
+
 ### Fixed
 
 - Share a bounded Wallet CLI queue across networks. Run one signing operation at a time by default and return a retryable HTTP 503 when EVM Batch authorizer requests, including refunds, exceed capacity.
