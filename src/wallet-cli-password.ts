@@ -3,10 +3,10 @@ import { finished } from "node:stream/promises";
 import type { WalletDependencies } from "@bankofai/agent-wallet";
 import {
   defaultSecretProviderFactory,
-  WalletCliClient,
   type SecretLease,
   type SecretProvider,
 } from "@bankofai/agent-wallet/advanced";
+import { LimitedWalletCliClient } from "./wallet-cli-process-limit.js";
 
 const FACILITATOR_PASSWORD_REFERENCE = "facilitator:1password";
 
@@ -79,14 +79,17 @@ export class CachedWalletPassword implements SecretProvider {
 }
 
 /** Keep 1Password credentials and the legacy password variable out of wallet-cli. */
-export function walletCliDependencies(cache?: CachedWalletPassword): WalletDependencies {
+export function walletCliDependencies(cache?: CachedWalletPassword, maxConcurrent = 1): WalletDependencies {
+  let client: LimitedWalletCliClient | undefined;
   return {
     walletCli: {
       clientFactory: () => {
+        if (client) return client;
         const env = Object.fromEntries(Object.entries(process.env).filter(
           ([key]) => !/^OP_/i.test(key) && key.toUpperCase() !== "AGENT_WALLET_PASSWORD",
         ));
-        return new WalletCliClient({ env });
+        client = new LimitedWalletCliClient({ env }, maxConcurrent);
+        return client;
       },
       secretProviderFactory: (value, context) => {
         if (value !== FACILITATOR_PASSWORD_REFERENCE) return defaultSecretProviderFactory(value, context);

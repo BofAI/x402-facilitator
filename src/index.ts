@@ -8,6 +8,7 @@
  * HTTP servers and the shutdown handler.
  */
 import { createRequire } from "node:module";
+import { setTimeout as sleep } from "node:timers/promises";
 import { serve, type ServerType } from "@hono/node-server";
 import { Hono } from "hono";
 import { getWalletCliPasswordSource, loadConfig } from "./config.js";
@@ -17,12 +18,16 @@ import { buildFacilitator } from "./facilitator.js";
 import { createApp } from "./server.js";
 import { metricsHandler } from "./metrics.js";
 import { buildRuntimeConfig } from "./runtime.js";
-import { logger } from "./logger.js";
+import { closeLogFile, logger } from "./logger.js";
 import { createSponsoringService } from "./sponsoring/service.js";
 import { createSponsoringServices, closeSponsoringServices } from "./sponsoring/services.js";
 import { buildTronFacilitatorSigner } from "./signer.js";
 import { requireCanonicalNetwork } from "./network.js";
 import { CachedWalletPassword, walletCliDependencies } from "./wallet-cli-password.js";
+
+async function flushLogs(): Promise<void> {
+  await Promise.race([closeLogFile().catch(() => {}), sleep(2000, undefined, { ref: false })]);
+}
 
 async function main(): Promise<void> {
   const { version } = createRequire(import.meta.url)("../package.json") as { version: string };
@@ -39,7 +44,7 @@ async function main(): Promise<void> {
     : undefined;
   // Fetch while the startup credential is valid, before accepting signing requests.
   if (walletPassword) await (await walletPassword.acquire()).dispose();
-  const walletDependencies = walletCliDependencies(walletPassword);
+  const walletDependencies = walletCliDependencies(walletPassword, cfg.wallet_cli?.max_concurrent);
 
   const sponsoring = await createSponsoringServices(rt.sponsoringConfigs, async config =>
     createSponsoringService(config, await buildTronFacilitatorSigner(requireCanonicalNetwork(config.network), walletDependencies),
@@ -81,7 +86,10 @@ async function main(): Promise<void> {
     );
   }
 
+  let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     logger.info("Shutting down", { signal });
     stopApiKeyRefresher();
     for (const s of servers) s.close();
@@ -89,7 +97,7 @@ async function main(): Promise<void> {
       await closeSponsoringServices(sponsoring);
     } finally {
       walletPassword?.close();
-      await disposeDatabase();
+      await disposeDatabase().finally(flushLogs);
     }
     process.exit(0);
   };
@@ -97,7 +105,8 @@ async function main(): Promise<void> {
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
 }
 
-main().catch((err) => {
+main().catch(async (err) => {
   logger.error("Fatal startup error", { err: String(err) });
+  await flushLogs();
   process.exit(1);
 });

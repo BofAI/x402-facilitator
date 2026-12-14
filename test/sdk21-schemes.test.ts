@@ -18,10 +18,15 @@ import { createApp, type AppDeps } from "../src/server.js";
 import { refreshApiKeysCache } from "../src/auth.js";
 import { resetRateLimitState } from "../src/rate-limit.js";
 import { registerPermit2ReplayGuard } from "../src/permit2-replay.js";
+import { BoundedTronPendingSettlementStore } from "../src/tron-pending-settlement.js";
 
 const db = vi.hoisted(() => ({ saved: [] as Array<Record<string, unknown>>, locks: 0, unlocks: 0 }));
 vi.mock("../src/db/index.js", () => ({
-  getActiveApiKeyAuth: async () => [{ key: "sdk21-test-key", sellerId: "sdk21-seller" }],
+  getActiveApiKeyAuth: async () => [
+    { key: "sdk21-test-key", sellerId: "sdk21-seller" },
+    { key: "rotated-key", sellerId: "sdk21-seller" },
+    { key: "other-key", sellerId: "other-seller" },
+  ],
   getSettlementsByAuthorization: async () => [],
   getSettlementsBySeller: async () => [],
   getSettlementsByTxHash: async () => [],
@@ -67,10 +72,11 @@ function payment(payload: Record<string, unknown>, accepted = requirements("batc
   return { x402Version: 2, accepted, payload };
 }
 
-function fixture(scheme: "upto" | "batch-settlement") {
+function fixture(scheme: "upto" | "batch-settlement", pendingSettlementStore?: BoundedTronPendingSettlementStore) {
   const state = { balance: 10_000n, claimed: 0n, refundNonce: 0n, receiverClaimed: 4000n,
     receiverSettled: 0n, consumed: false, writeError: false, receipt: "success" as "success" | "reverted" | "pending" };
   const writes: Array<{ functionName: string; args: readonly unknown[] }> = [];
+  const receipts: string[] = [];
   const authorizations: Array<{ primaryType: string; signature: string }> = [];
   const hooks: string[] = [];
   const signer: FacilitatorTronSigner = {
@@ -108,7 +114,10 @@ function fixture(scheme: "upto" | "batch-settlement") {
       if (functionName === "refundWithSignature") expect(args[3]).toBe(authorizations.at(-1)?.signature);
       return transaction;
     },
-    waitForTransactionReceipt: async () => ({ status: state.receipt }),
+    waitForTransactionReceipt: async ({ hash }) => {
+      receipts.push(hash);
+      return { status: state.receipt };
+    },
   };
   const authorizer = { address: receiver, signTypedData: async (args: Parameters<ClientTronSigner["signTypedData"]>[0]) => {
     const signature = await signing(receiverKey)(args);
@@ -119,18 +128,20 @@ function fixture(scheme: "upto" | "batch-settlement") {
     return signature;
   } };
   const core = new x402Facilitator().register(network,
-    scheme === "upto" ? new UptoTronScheme(signer) : new BatchSettlementTronScheme(signer, authorizer));
-  registerPermit2ReplayGuard(core, network, signer);
+    scheme === "upto" ? new UptoTronScheme(signer, { pendingSettlementStore })
+      : new BatchSettlementTronScheme(signer, authorizer, { pendingSettlementStore }));
+  registerPermit2ReplayGuard(core, network, signer, { allowTronPendingRecovery: !!pendingSettlementStore });
   core.onAfterVerify(async () => { hooks.push("verified"); });
   core.onVerifyFailure(async () => { hooks.push("verify-failed"); });
   core.onBeforeSettle(async () => { hooks.push("before-settle"); });
   core.onAfterSettle(async () => { hooks.push("settled"); });
   const app = createApp(core, deps);
-  const post = (route: "/verify" | "/settle", value: PaymentPayload, req = value.accepted) => app.request(route, {
-    method: "POST", headers: { "content-type": "application/json", "X-API-KEY": "sdk21-test-key" },
+  const post = (route: "/verify" | "/settle", value: PaymentPayload, req = value.accepted,
+    apiKey: string | null = "sdk21-test-key") => app.request(route, {
+    method: "POST", headers: { "content-type": "application/json", ...(apiKey && { "X-API-KEY": apiKey }) },
     body: JSON.stringify({ x402Version: 2, paymentPayload: value, paymentRequirements: req }),
   });
-  return { state, writes, hooks, authorizations, authorizer, post, signer };
+  return { state, writes, receipts, hooks, authorizations, authorizer, post, signer };
 }
 async function uptoPayment() {
   return new x402Client().register(network, new UptoClient(payerSigner))
@@ -206,6 +217,66 @@ describe("published SDK 2.1 TRON upto through createApp HTTP", () => {
     expect(test.writes).toHaveLength(0);
     expect(db.saved).toHaveLength(0);
     expect([db.locks, db.unlocks]).toEqual([1, 1]);
+  });
+
+  it("only lets the original seller reconcile a pending Permit2 payment after nonce consumption", async () => {
+    const test = fixture("upto", new BoundedTronPendingSettlementStore(network));
+    const payload = await uptoPayment();
+    test.state.receipt = "pending";
+    const submitted = await test.post("/settle", payload);
+    expect(await submitted.json()).toMatchObject({ errorReason: "settlement_pending", transaction });
+    test.state.receipt = "success";
+    test.state.consumed = true;
+
+    for (const key of ["other-key", null]) {
+      const rejected = await test.post("/settle", payload, payload.accepted, key);
+      expect(await rejected.json()).toMatchObject({
+        success: false, errorReason: "permit2_nonce_consumed", transaction: "",
+      });
+    }
+    expect(test.receipts).toEqual([transaction]);
+    expect(db.saved).toHaveLength(1);
+    const retry = await test.post("/settle", payload, payload.accepted, "rotated-key");
+    expect(await retry.json()).toMatchObject({ success: true, transaction });
+    expect(test.writes).toHaveLength(1);
+    expect(test.receipts).toEqual([transaction, transaction]);
+    expect(db.saved).toMatchObject([
+      { sellerId: "sdk21-seller", status: "failed" },
+      { sellerId: "sdk21-seller", status: "success", txHash: transaction },
+    ]);
+    expect([db.locks, db.unlocks]).toEqual([4, 4]);
+  });
+
+  it("reconciles a confirmed TRON Permit2 payment by its original hash and releases the only slot", async () => {
+    const test = fixture("upto", new BoundedTronPendingSettlementStore(network, 1, 1));
+    const payload = await uptoPayment();
+    test.state.receipt = "pending";
+    const submitted = await test.post("/settle", payload);
+    expect(await submitted.json()).toMatchObject({ success: false, errorReason: "settlement_pending", transaction });
+    expect(test.writes).toHaveLength(1);
+
+    test.state.receipt = "success";
+    test.state.consumed = true;
+    const changed = await test.post("/settle", payload, { ...payload.accepted, amount: "370" });
+    expect(await changed.json()).toMatchObject({ success: false, errorReason: "permit2_nonce_consumed", transaction: "" });
+    expect(test.receipts).toEqual([transaction]);
+
+    const reconciled = await test.post("/settle", payload);
+    expect(await reconciled.json()).toMatchObject({ success: true, transaction, amount: "1000" });
+    expect(test.receipts).toEqual([transaction, transaction]);
+    expect(test.writes).toHaveLength(1);
+    expect(db.saved.at(-1)).toMatchObject({ status: "success", txHash: transaction });
+
+    const completedReplay = await test.post("/settle", payload);
+    expect(await completedReplay.json()).toMatchObject({
+      success: false, errorReason: "permit2_nonce_consumed", transaction: "",
+    });
+    expect(test.receipts).toHaveLength(2);
+
+    test.state.consumed = false;
+    const fresh = await test.post("/settle", await uptoPayment());
+    expect(await fresh.json()).toMatchObject({ success: true });
+    expect(test.writes).toHaveLength(2);
   });
 });
 

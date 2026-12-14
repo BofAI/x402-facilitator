@@ -23,11 +23,30 @@ interface NonceBitmapReader {
 }
 
 const UINT256_LIMIT = 1n << 256n;
-const settlementLease = new AsyncLocalStorage<{ lost: boolean }>();
+interface SettlementLease {
+  lost: boolean;
+  tronRecovery?: "required" | "matched";
+}
+const settlementLease = new AsyncLocalStorage<SettlementLease>();
 
 /** A lost advisory-lock session cannot authorize a later signing/broadcast step. */
 export function assertPermit2SettlementLease(): void {
   if (settlementLease.getStore()?.lost) throw new Permit2ReplayError("permit2_storage_unavailable");
+}
+
+/** The SDK's pending store receives the exact key for this payment and its terms. */
+export function requireOriginalTronSettlement(transaction?: string): void {
+  const lease = settlementLease.getStore();
+  if (!lease?.tronRecovery) return;
+  assertPermit2SettlementLease();
+  if (!transaction) throw new Permit2ReplayError("permit2_nonce_consumed");
+  lease.tronRecovery = "matched";
+}
+
+/** A retry of an already consumed nonce may only check the original receipt. */
+export function assertTronPermit2SigningAllowed(): void {
+  assertPermit2SettlementLease();
+  if (settlementLease.getStore()?.tronRecovery) throw new Permit2ReplayError("permit2_nonce_consumed");
 }
 const NONCE_BITMAP_ABI = [{ type: "function", name: "nonceBitmap", stateMutability: "view",
   inputs: [{ name: "owner", type: "address" }, { name: "wordPos", type: "uint256" }],
@@ -76,6 +95,7 @@ export function registerPermit2ReplayGuard(
   facilitator: x402Facilitator,
   network: CanonicalNetwork,
   signer: NonceBitmapReader,
+  { allowTronPendingRecovery = false }: { allowTronPendingRecovery?: boolean } = {},
 ): void {
   facilitator.onBeforeSettle(async ({ paymentPayload, requirements }) => {
     let identity: Permit2Identity | null;
@@ -91,8 +111,14 @@ export function registerPermit2ReplayGuard(
       assertPermit2SettlementLease();
       if (typeof bitmap !== "bigint" || bitmap < 0n || bitmap >= UINT256_LIMIT)
         throw new Error("Invalid nonce bitmap");
-      if ((bitmap & (1n << (identity.nonce & 255n))) !== 0n)
+      if ((bitmap & (1n << (identity.nonce & 255n))) !== 0n) {
+        const lease = settlementLease.getStore();
+        if (lease && allowTronPendingRecovery && familyOf(network) === "tron") {
+          lease.tronRecovery = "required";
+          return;
+        }
         return { abort: true, reason: "permit2_nonce_consumed" };
+      }
     } catch (error) {
       if (error instanceof Permit2ReplayError) return { abort: true, reason: error.message };
       return { abort: true, reason: "permit2_nonce_check_unavailable" };
@@ -108,7 +134,7 @@ export async function withPermit2SettlementLock<T>(pool: Pool, identity: Permit2
   try { client = await pool.connect(); }
   catch { throw new Permit2ReplayError("permit2_storage_unavailable"); }
   let acquired = false, discard = false;
-  const lease = { lost: false };
+  const lease: SettlementLease = { lost: false };
   const onSessionError = (error: Error) => {
     lease.lost = true;
     discard = true;
@@ -124,7 +150,11 @@ export async function withPermit2SettlementLock<T>(pool: Pool, identity: Permit2
     }
     if (lease.lost) throw new Permit2ReplayError("permit2_storage_unavailable");
     if (!acquired) throw new Permit2ReplayError("permit2_authorization_busy");
-    return await settlementLease.run(lease, settle);
+    const result = await settlementLease.run(lease, settle);
+    // The SDK catches pending-store errors internally. Preserve the replay
+    // rejection when the SDK never found an original transaction for this key.
+    if (lease.tronRecovery === "required") throw new Permit2ReplayError("permit2_nonce_consumed");
+    return result;
   } finally {
     if (acquired && !discard) {
       try {

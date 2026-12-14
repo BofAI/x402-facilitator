@@ -38,6 +38,7 @@ const networkConfigSchema = z
 const facilitatorConfigSchema = z
   .object({
     resource_sponsoring: sponsoringConfigsSchema.optional(),
+    wallet_cli: z.object({ max_concurrent: positiveInt.optional() }).strict().optional(),
     server: z.object({ host: z.string().min(1).optional(), port: port.optional() }).strict().optional(),
     logging: z
       .object({
@@ -48,6 +49,8 @@ const facilitatorConfigSchema = z
           .optional(),
         dir: z.string().min(1).optional(),
         filename: z.string().min(1).optional(),
+        max_file_bytes: positiveInt.optional(),
+        max_archives: positiveInt.max(20).optional(),
       })
       .strict()
       .optional(),
@@ -434,8 +437,7 @@ export const logLevel = (cfg: FacilitatorConfig): Level => {
 /**
  * Resolved log file path (`dir/filename`), or null when file logging is off.
  * Mirrors legacy: file logging is enabled only when both `logging.dir` and
- * `logging.filename` are set. The name is fixed (not timestamped); the file is
- * appended to across restarts.
+ * `logging.filename` are set. This is the stable active file path used by rotation.
  */
 export const logFilePath = (cfg: FacilitatorConfig): string | null => {
   const { dir, filename } = cfg.logging ?? {};
