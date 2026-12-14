@@ -51,29 +51,59 @@ export async function preserveWalletCliRefundBusy(settle: () => Promise<SettleRe
 
 const aborted = () => new WalletCliExecutionError("wallet-cli operation was aborted", "aborted");
 
-/** Use one client per Facilitator so all networks share the same process slots
- * and a single SDK metadata handshake. */
+/** Admit each SDK operation once. The inner client can run the full compatibility
+ * handshake (including its nested networks command) in the caller's slot. */
 export class LimitedWalletCliClient extends WalletCliClient {
+  private readonly sdk: WalletCliClient;
   private inFlight = 0;
-  private readonly waiting: Array<() => void> = [];
+  private readonly waiting: Array<() => boolean> = [];
 
   constructor(options: WalletCliClientOptions, private readonly maxConcurrent: number) {
-    super(options);
+    super();
+    this.sdk = new WalletCliClient(options);
   }
 
-  override async run<T>(args: string[], contract: WalletCliRunContract<T>) {
-    await this.acquire(contract.signal);
+  override ensureCompatible(...args: Parameters<WalletCliClient["ensureCompatible"]>) {
+    return this.withSlot(() => this.sdk.ensureCompatible(...args));
+  }
+
+  override currentAccount(...args: Parameters<WalletCliClient["currentAccount"]>) {
+    return this.withSlot(() => this.sdk.currentAccount(...args));
+  }
+
+  override signTronTransaction(...args: Parameters<WalletCliClient["signTronTransaction"]>) {
+    return this.withSlot(() => this.sdk.signTronTransaction(...args), args[4]);
+  }
+
+  override signEvmTransaction(...args: Parameters<WalletCliClient["signEvmTransaction"]>) {
+    return this.withSlot(() => this.sdk.signEvmTransaction(...args), args[4]);
+  }
+
+  override signTypedData(...args: Parameters<WalletCliClient["signTypedData"]>) {
+    return this.withSlot(() => this.sdk.signTypedData(...args), args[4]);
+  }
+
+  override run<T>(args: string[], contract: WalletCliRunContract<T>) {
+    return this.withSlot(() => this.sdk.run(args, contract), contract.signal);
+  }
+
+  private async withSlot<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    await this.acquire(signal);
     try {
-      return await super.run(args, contract);
+      if (signal?.aborted) throw aborted();
+      return await operation();
     } finally {
-      const next = this.waiting.shift();
-      if (next) {
-        queued.set(this.waiting.length);
-        next();
-      } else {
-        active.set(--this.inFlight);
-      }
+      this.release();
     }
+  }
+
+  private release(): void {
+    while (this.waiting.length) {
+      const ready = this.waiting.shift()!;
+      queued.set(this.waiting.length);
+      if (ready()) return;
+    }
+    active.set(--this.inFlight);
   }
 
   private async acquire(signal?: AbortSignal): Promise<void> {
@@ -84,29 +114,35 @@ export class LimitedWalletCliClient extends WalletCliClient {
     }
     if (this.waiting.length >= MAX_QUEUED) throw new WalletCliBusyError("queue_full");
 
-    await new Promise<void>((resolve, reject) => {
+    const deadline = performance.now() + QUEUE_WAIT_MS;
+    const admitted = await new Promise<boolean>((resolve, reject) => {
       const cleanup = () => {
         clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
       };
       const ready = () => {
         cleanup();
-        resolve();
+        const inTime = performance.now() < deadline;
+        resolve(inTime);
+        return inTime;
       };
-      const cancel = (error: Error) => {
+      const cancel = (error?: Error) => {
         const index = this.waiting.indexOf(ready);
         if (index === -1) return;
         this.waiting.splice(index, 1);
         queued.set(this.waiting.length);
         cleanup();
-        reject(error);
+        if (error) reject(error);
+        else resolve(false);
       };
       const onAbort = () => cancel(aborted());
-      const timer = setTimeout(() => cancel(new WalletCliBusyError("queue_timeout")), QUEUE_WAIT_MS);
+      const timer = setTimeout(() => cancel(), QUEUE_WAIT_MS);
       timer.unref();
       this.waiting.push(ready);
       queued.set(this.waiting.length);
       signal?.addEventListener("abort", onAbort, { once: true });
     });
+    // Construct the error in the waiting request's refund context, even at handoff.
+    if (!admitted) throw new WalletCliBusyError("queue_timeout");
   }
 }

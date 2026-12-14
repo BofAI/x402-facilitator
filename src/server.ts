@@ -42,6 +42,7 @@ import type { SponsoringService } from "./sponsoring/service.js";
 import { sponsoringForNetwork } from "./sponsoring/services.js";
 import { permit2Identity, Permit2ReplayError, permit2ReplayReason, withPermit2SettlementLock } from "./permit2-replay.js";
 import { preserveWalletCliRefundBusy, WalletCliBusyError } from "./wallet-cli-process-limit.js";
+import { withSettlementSeller } from "./tron-pending-settlement.js";
 
 export interface AppDeps {
   buildInfo?: { version: string; revision?: string };
@@ -344,9 +345,10 @@ export function createApp(facilitator: x402Facilitator, deps: AppDeps): Hono<{ V
     // The ledger uses the submitted nonce spelling. The SDK needs decimal uint256 fields.
     const sdkPayload = normalizeEvmExactAuthorization(paymentPayload, paymentRequirements);
 
+    const sellerId = c.get("sellerId");
     let result;
     try {
-      const settle = () => facilitator.settle(sdkPayload, paymentRequirements);
+      const settle = () => withSettlementSeller(sellerId, () => facilitator.settle(sdkPayload, paymentRequirements));
       const identity = permit2Identity(paymentPayload, paymentRequirements);
       if (identity) {
         let pool;
@@ -390,7 +392,6 @@ export function createApp(facilitator: x402Facilitator, deps: AppDeps): Hono<{ V
       logger.warn("settle failed", { network, nonce, txHash, reason: errorReason });
     }
     try {
-      const sellerId = c.get("sellerId");
       await saveSettlement({
         sellerId,
         network,
