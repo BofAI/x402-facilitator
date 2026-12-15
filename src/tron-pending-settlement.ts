@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type {
   TronPendingSettlement,
   TronPendingSettlementStore,
@@ -20,7 +21,15 @@ const rejections = new Counter({
   registers: [registry],
 });
 
+// The SDK keys payments by payload and terms, which do not include the HTTP seller.
+const settlementSeller = new AsyncLocalStorage<string | null>();
+
+export function withSettlementSeller<T>(sellerId: string | null, settle: () => Promise<T>): Promise<T> {
+  return settlementSeller.run(sellerId, settle);
+}
+
 interface Slot {
+  readonly sellerId: string | null;
   active: boolean;
   record?: TronPendingSettlement;
 }
@@ -54,19 +63,22 @@ export class BoundedTronPendingSettlementStore implements TronPendingSettlementS
     if (slot) slot.record = undefined;
   }
 
-  private reject(reason: "busy" | "concurrency" | "capacity"): never {
+  private reject(reason: "busy" | "concurrency" | "capacity" | "seller_mismatch"): never {
     rejections.inc({ network: this.network, reason });
     throw new Error(`TRON settlement admission rejected: ${reason}`);
   }
 
   async withLock<T>(key: string, action: () => Promise<T>): Promise<T> {
     let slot = this.slots.get(key);
+    const sellerId = settlementSeller.getStore() ?? null;
+    // Reject before matching a consumed nonce or letting the SDK read/delete the record.
+    if (slot && slot.sellerId !== sellerId) this.reject("seller_mismatch");
     requireOriginalTronSettlement(slot?.record?.transaction);
     if (slot?.active) this.reject("busy");
     if (this.activeAttempts >= this.maxActiveAttempts) this.reject("concurrency");
     if (!slot) {
       if (this.slots.size >= this.maxSlots) this.reject("capacity");
-      slot = { active: false };
+      slot = { sellerId, active: false };
       this.slots.set(key, slot);
       slotsUsed.set({ network: this.network }, this.slots.size);
     }

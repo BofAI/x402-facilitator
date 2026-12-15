@@ -360,7 +360,9 @@ Configure container stdout/stderr retention through the Docker logging driver.
 Each configured TRON network shares 2,048 in-memory settlement slots and admits
 up to 64 concurrent attempts per process. An unresolved record keeps its slot
 and remains available for retry with the original transaction or GasFree trace
-ID. When capacity is exhausted, new payments receive HTTP 503 before submission.
+ID. Retries must use the original seller identity. A rotated API key for the same
+seller works, and anonymous submissions require anonymous retries. When capacity
+is exhausted, new payments receive HTTP 503 before submission.
 Monitor `tron_settlement_slots_used` and `tron_settlement_admission_rejections_total`.
 Pending records are process-local and survive only until the process exits.
 
@@ -385,8 +387,10 @@ Wallet passes a one-use copy to wallet-cli over stdin and disposes of the copy
 after signing. Normal shutdown clears the cached password and outstanding copies.
 
 Each Facilitator process runs one Wallet CLI operation at a time by default
-across all networks and signers. Up to four operations can wait for a slot for
-30 seconds. Overloaded EVM Batch authorizer requests return HTTP 503 and
+across all networks and signers. Each signing operation holds its slot through
+any compatibility handshake after a wallet migration. Up to four operations can
+wait for a slot for 30 seconds. Expired requests are skipped at handoff.
+Overloaded EVM Batch authorizer requests return HTTP 503 and
 `Retry-After`. Increase `wallet_cli.max_concurrent` only after measuring the
 container's memory headroom with real signing load. Monitor
 `wallet_cli_active_operations`, `wallet_cli_queued_operations` and
