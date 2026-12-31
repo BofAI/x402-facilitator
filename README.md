@@ -23,7 +23,7 @@ A TypeScript/Node service.
 
 ### Prerequisites
 
-- Node.js 24.22.1+ (24.x) or 26.12.1+. Docker and CI pin 24.22.2.
+- Node.js 24.24.0+ (24.x) or 26.15.1+. Docker and CI pin 24.24.0.
 - PostgreSQL
 - A configured agent-wallet v3 provider (`raw_secret`, `privy`, or `wallet_cli`)
 - For the built-in configs, a reachable 1Password Connect endpoint and a token with read access to the environment’s vault.

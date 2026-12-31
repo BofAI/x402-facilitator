@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reconcile previously stuck TRON Approvals using solidified chain evidence without rebroadcasting payments.
 - Return 409 for sponsoring recovery and 404 for disabled readiness. Distinguish malformed payment requests from RPC and service failures on verify and settle.
 - Update the ws override to 8.23.4.
+- Pin TronWeb 6.5.3 for Facilitator and both TRON SDK packages. Use Node.js 24.24.0 in CI and Docker.
 
 ### Fixed
 
