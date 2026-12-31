@@ -9,6 +9,7 @@ import { guardSponsoringChain } from "./chain.js";
 import { createAnchoredSponsoringChain } from "./sdk-chain.js";
 import { createReclaimAnchor } from "./reclaim-anchor.js";
 import { buildResourceOwnerSigner } from "./signer.js";
+import { resolveExpiredApproval } from "./expired-approval.js";
 import { recoverExpiredOperation } from "./recovery.js";
 import { RecoverableChainError, recoverableChainBoundary, storageBoundary } from "./recovery-errors.js";
 import { hasUnresolvedResourceActions } from "./admission.js";
@@ -95,7 +96,13 @@ export async function createSponsoringService(config: SponsoringConfig, settleme
 
     async function refreshAdmission(): Promise<void> {
       const reserved = await store.listRecoverable(Number.MAX_SAFE_INTEGER);
-      mode = reserved.some(hasUnresolvedResourceActions) ? "RECOVERING" : "READY";
+      const next = reserved.some(hasUnresolvedResourceActions) ? "RECOVERING" : "READY";
+      if (next !== mode) {
+        logger.info("Resource sponsoring readiness changed", {
+          network: config.network, previous: mode, mode: next, activeOperations: reserved.length,
+        });
+      }
+      mode = next;
       activeSponsors.set({ network: config.network }, reserved.length);
       sponsoringReady.set({ network: config.network }, mode === "READY" ? 1 : 0);
     }
@@ -126,9 +133,17 @@ export async function createSponsoringService(config: SponsoringConfig, settleme
         let recoveryFailure: RecoverableChainError | undefined;
         for (const operation of operations) {
           try {
-            if (Date.now() >= (await store.deadlines(operation.key)).businessDeadline) {
+            const { businessDeadline } = await store.deadlines(operation.key);
+            if (Date.now() >= businessDeadline || Date.now() >= Number(operation.request.approvalExpiration)) {
               await store.runExclusive(`${operation.network}:${operation.payer}`, async () => {
-                await recoverExpiredOperation(operation, store, chain, delegated);
+                // Only the recovery worker can resolve an expired Approval. The
+                // synchronous signing and settlement deadlines remain unchanged.
+                await recoverExpiredOperation(operation, store, {
+                  ...chain,
+                  confirm: txID => txID === operation.approvalTxID
+                    ? resolveExpiredApproval(tron, operation, request => chain.allowanceSufficient(request))
+                    : chain.confirm(txID),
+                }, delegated, businessDeadline);
               });
             }
           } catch (error) {

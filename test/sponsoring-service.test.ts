@@ -497,6 +497,48 @@ describe("sponsoring service lifecycle", () => {
     } finally { rpc.mockRestore(); vi.useRealTimers(); }
   });
 
+  it.each([330000, 29 * 86400000])("retries a failed solid lookup at the next tick for an Approval aged %i ms", async age => {
+    vi.useFakeTimers();
+    const config = testConfig();
+    const now = Date.now(), created = now - age, approvalTxID = "b".repeat(64), payer = settlement.getAddresses()[0];
+    const store = new SqliteSponsoringCoordinator(config.database,
+      { network: config.network, owner: config.owner, permissionId: config.permission_id },
+      { energy: 1000000000n, bandwidth: 1000000000n, budget: 100000000n, management: 10000n });
+    const op = { key: "expired", network: config.network, payer, approvalTxID, requestDigest: "old", revision: 0,
+      createdAtMs: created, status: "approval_submitted", budgetUnits: 1n,
+      request: { network: config.network, payer, approvalTxID, asset: config.assets[0], spender: config.owner,
+        approvalExpiration: String(created + 300000), requiredAllowance: "1", paymentRequirements: { amount: "1" } },
+      plan: { legs: [], energyRequired: 0n, bandwidthRequired: 0n, managementBandwidthRequired: 0n, replacementCost: 1n },
+      actions: [{ kind: "approval", txID: approvalTxID, signedTransaction: "aa", status: "prepared" }],
+    } as Trc20SponsoringOperation;
+    await store.admit(op);
+    store.close();
+    let online = false;
+    const rpc = vi.spyOn(providers.HttpProvider.prototype, "request").mockImplementation(async path => {
+      if (path === "walletsolidity/getdelegatedresourceaccountindexv2") return {};
+      if (path === "walletsolidity/getnowblock") return { block_header: { raw_data: { number: 20, timestamp: now } } };
+      if (path === "walletsolidity/gettransactioninfobyid") {
+        if (!online) throw new Error("RPC timeout");
+        return { id: approvalTxID, blockNumber: 10, receipt: { result: "REVERT" } };
+      }
+      throw new Error(`Unexpected RPC: ${path}`);
+    });
+    const service = await createSponsoringService(config, settlement);
+    const db = new DatabaseSync(config.database, { readOnly: true });
+    const read = () => deserialize((db.prepare("SELECT payload FROM operations WHERE key=?").get(op.key) as { payload: Uint8Array }).payload);
+    try {
+      service.start();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(service.readiness().mode).toBe("DEGRADED");
+      expect(read().actions[0].status).toBe("unknown");
+      online = true;
+      await vi.advanceTimersByTimeAsync(15000);
+      expect(service.readiness().mode).toBe("READY");
+      expect(read()).toMatchObject({ status: "recovered", actions: [{ status: "failed", txID: approvalTxID }] });
+      expect(rpc.mock.calls.some(([path]) => path === "wallet/broadcasthex")).toBe(false);
+    } finally { db.close(); await service.close(); rpc.mockRestore(); vi.useRealTimers(); }
+  });
+
   it("opens new admission after confirmed reclaim but keeps its capacity debt through restart", async () => {
     vi.useFakeTimers();
     const config = testConfig();

@@ -37,6 +37,7 @@ import {
 } from "./db/index.js";
 import { SETTLEMENT_TEXT_LIMITS } from "./db/schema.js";
 import { logger } from "./logger.js";
+import { paymentFailureStatus, paymentInputError } from "./payment-errors.js";
 import { sponsoringAccessError } from "./sponsoring/access.js";
 import type { SponsoringService } from "./sponsoring/service.js";
 import { sponsoringForNetwork } from "./sponsoring/services.js";
@@ -193,6 +194,14 @@ function errorResponse(c: Context, status: 400 | 404 | 413 | 503, code: string, 
   return c.json({ code, message }, status);
 }
 
+function failureStatus(c: Context, reason: string | undefined, sponsor?: SponsoringService) {
+  let status = paymentFailureStatus(reason);
+  if (reason === "sponsor_recovery_in_progress" && sponsor && sponsor.readiness().mode !== "RECOVERING")
+    status = 503;
+  if (status === 503 || reason === "sponsor_recovery_in_progress") c.header("Retry-After", "15");
+  return status;
+}
+
 /** Keep Permit2 guard failures consistent across thrown and structured Core results. */
 function permit2FailureResponse(c: Context, reason: string | undefined, network: string): Response | undefined {
   switch (reason) {
@@ -258,13 +267,18 @@ export function createApp(facilitator: x402Facilitator, deps: AppDeps): Hono<{ V
     const services = deps.sponsoring ?? [];
     const network = c.req.query("network");
     const states = services.map(service => service.readiness());
+    const unavailable = states.find(item => !item.ready && item.mode !== "RECOVERING");
+    const ready = states.length > 0 && states.every(item => item.ready);
     const state = network !== undefined
       ? sponsoringForNetwork(services, network)?.readiness() ?? { ready: false, mode: "DISABLED", network }
       : states.length === 1 ? states[0]
-      : { ready: states.length > 0 && states.every(state => state.ready),
-        mode: states.length === 0 ? "DISABLED" : states.every(state => state.ready) ? "READY" : "RECOVERING",
+      : { ready, mode: states.length === 0 ? "DISABLED" : ready ? "READY" : unavailable?.mode ?? "RECOVERING",
         networks: states };
-    return c.json(state, state.ready ? 200 : 503);
+    c.header("Cache-Control", "no-store");
+    if (state.ready) return c.json(state, 200);
+    if (state.mode === "DISABLED") return c.json(state, 404);
+    c.header("Retry-After", "15");
+    return c.json(state, state.mode === "RECOVERING" ? 409 : 503);
   });
 
   const requireVerifyAuthCache = requireFreshApiKeyCache((c) =>
@@ -282,25 +296,19 @@ export function createApp(facilitator: x402Facilitator, deps: AppDeps): Hono<{ V
       return c.json({ isValid: false, invalidReason: "missing_parameters" }, 400);
     }
     try {
+      const sponsor = sponsoringForNetwork(deps.sponsoring ?? [], parsed.paymentRequirements.network);
       const reason = sponsoringAccessError(parsed.paymentPayload.extensions, parsed.paymentRequirements,
-        c.get("isAuthenticated") === true,
-        sponsoringForNetwork(deps.sponsoring ?? [], parsed.paymentRequirements.network)?.access());
-      if (reason) {
-        if (reason === "sponsor_recovery_in_progress") c.header("Retry-After", "15");
-        return c.json({ isValid: false, invalidReason: reason }, reason === "sponsor_recovery_in_progress" ? 503 : 403);
-      }
+        c.get("isAuthenticated") === true, sponsor?.access());
+      if (reason) return c.json({ isValid: false, invalidReason: reason }, failureStatus(c, reason, sponsor));
       const { paymentPayload, paymentRequirements } = parsed;
       const result = await facilitator.verify(normalizeEvmExactAuthorization(paymentPayload, paymentRequirements), paymentRequirements);
-      if (!result.isValid) logger.warn("verify invalid", { reason: result.invalidReason });
-      if (["sponsor_owner_busy", "sponsor_recovery_in_progress", "sponsor_storage_unavailable"].includes(result.invalidReason ?? "")) {
-        c.header("Retry-After", "15");
-        return c.json(result, 503);
-      }
-      if (!result.isValid && isMalformedEvmExact(parsed.paymentRequirements, result.invalidReason)) {
-        return c.json({ ...result, invalidReason: "invalid_payload" });
-      }
-      return c.json(result);
+      if (result.isValid) return c.json(result);
+      const invalidReason = isMalformedEvmExact(paymentRequirements, result.invalidReason) ? "invalid_payload" : result.invalidReason;
+      logger.warn("verify invalid", { reason: invalidReason });
+      return c.json({ ...result, invalidReason }, failureStatus(c, invalidReason, sponsor));
     } catch (err) {
+      const invalidReason = paymentInputError(err, parsed.paymentPayload, parsed.paymentRequirements);
+      if (invalidReason) return c.json({ isValid: false, invalidReason }, 400);
       if (err instanceof WalletCliBusyError) {
         c.header("Retry-After", "15");
         return c.json({ isValid: false, invalidReason: "wallet_cli_busy" }, 503);
@@ -327,13 +335,10 @@ export function createApp(facilitator: x402Facilitator, deps: AppDeps): Hono<{ V
       return c.json({ success: false, errorReason: "missing_parameters" }, 400);
     }
     const { paymentPayload, paymentRequirements } = parsed;
+    const sponsor = sponsoringForNetwork(deps.sponsoring ?? [], paymentRequirements.network);
     const sponsorError = sponsoringAccessError(paymentPayload.extensions, paymentRequirements,
-      c.get("isAuthenticated") === true,
-      sponsoringForNetwork(deps.sponsoring ?? [], paymentRequirements.network)?.access());
-    if (sponsorError) {
-      c.header("Retry-After", "15");
-      return c.json({ success: false, errorReason: sponsorError }, sponsorError === "sponsor_recovery_in_progress" ? 503 : 403);
-    }
+      c.get("isAuthenticated") === true, sponsor?.access());
+    if (sponsorError) return c.json({ success: false, errorReason: sponsorError }, failureStatus(c, sponsorError, sponsor));
     const requirements = paymentRequirements;
     const accepted = paymentPayload.accepted;
     const network = requirements.network ?? accepted?.network ?? "";
@@ -359,6 +364,8 @@ export function createApp(facilitator: x402Facilitator, deps: AppDeps): Hono<{ V
         result = await settle();
       }
     } catch (err) {
+      const errorReason = paymentInputError(err, paymentPayload, requirements);
+      if (errorReason) return c.json({ success: false, network, transaction: "", errorReason }, 400);
       const response = permit2FailureResponse(c, permit2ReplayReason(err), network);
       if (response) return response;
       if (err instanceof WalletCliBusyError) {
@@ -416,11 +423,7 @@ export function createApp(facilitator: x402Facilitator, deps: AppDeps): Hono<{ V
       });
     }
 
-    if (["sponsor_owner_busy", "sponsor_recovery_in_progress", "sponsor_storage_unavailable"].includes(result.errorReason ?? "")) {
-      c.header("Retry-After", "15");
-      return c.json(result, 503);
-    }
-    return c.json(result, tronStoreUnavailable ? 503 : 200);
+    return c.json(result, result.success ? 200 : failureStatus(c, result.errorReason, sponsor));
   });
 
   // Lookup by settlement tx hash.

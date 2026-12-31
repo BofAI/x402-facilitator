@@ -11,7 +11,7 @@ import { Hono } from "hono";
 import { x402Facilitator } from "@x402/core/facilitator";
 import { ExactEvmScheme } from "@x402/evm/exact/facilitator";
 import { BatchSettlementEvmScheme } from "@x402/evm/batch-settlement/facilitator";
-import { encodeAbiParameters } from "viem";
+import { encodeAbiParameters, InvalidAddressError } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { createApp, type AppDeps } from "../src/server.js";
 import { refreshApiKeysCache } from "../src/auth.js";
@@ -213,14 +213,68 @@ describe("createApp /settle integration (P2-04)", () => {
       waitForTransactionReceipt: async () => ({ status: "success" }),
     }));
     const app = createApp(facilitator, buildDeps());
-    const request = (path: "/verify" | "/settle", payload: Record<string, unknown>) => app.request(path, {
+    const request = (path: "/verify" | "/settle", payload: Record<string, unknown>, terms = evmRequirements) => app.request(path, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
-        paymentPayload: { x402Version: 2, accepted: evmRequirements, payload },
-        paymentRequirements: evmRequirements,
+        paymentPayload: { x402Version: 2, accepted: terms, payload },
+        paymentRequirements: terms,
       }),
     });
     return { request, writeContract };
   }
+
+  describe.each(["/verify", "/settle"])("HTTP failure classification for %s", route => {
+    const post = (facilitator: unknown, terms = evmRequirements) => makeApp(facilitator).request(route, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
+        paymentPayload: { x402Version: 2, accepted: terms, payload: { authorization: { from: "0xbad" } } },
+        paymentRequirements: terms,
+      }),
+    });
+    it("rejects unregistered scheme/network pairs as input errors", async () => {
+      const core = new x402Facilitator().register(evmRequirements.network, new ExactEvmScheme({
+        getAddresses: () => [evmRequirements.payTo],
+      } as never));
+      const res = await post(core, { ...evmRequirements, scheme: "bogus" });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ [route === "/verify" ? "invalidReason" : "errorReason"]: "unsupported_scheme_or_network" });
+    });
+    it.each([
+      [new InvalidAddressError({ address: "0xbad" }), 400],
+      [new InvalidAddressError({ address: "0xserver" }), 500],
+      [new Error("RPC failed"), 500],
+      [new TypeError("invalid argument"), 500],
+    ] as const)("classifies thrown %s without hiding backend faults", async (error, status) => {
+      const fail = async () => { throw error; };
+      const res = await post({ verify: fail, settle: fail });
+      expect(res.status).toBe(status);
+      expect(await res.text()).not.toContain(error.message);
+    });
+    it.each([
+      ["sponsor_approval_lifetime_exceeded", 400], ["missing_gasfree_payload", 400],
+      ["approval_semantics_invalid", 400], ["sponsor_storage_unavailable", 503],
+      ["invalid_exact_tron_rpc_read_failed", 503], ["internal_error", 500],
+      ["unknown_chain_state", 502], ["settlement_pending", 200],
+      ["invalid_gasfree_signature", 400], ["gasfree_expired", 400], ["gasfree_api_no_response", 502],
+      ["gasfree_missing_transaction_hash", 502], ["gasfree_invalid_transaction_hash", 502],
+    ] as const)("maps %s to %s and retains the protocol body", async (reason, status) => {
+      const res = await post({ verify: async () => ({ isValid: false, invalidReason: reason }),
+        settle: async () => ({ success: false, errorReason: reason, transaction: "" }) });
+      expect(res.status).toBe(status);
+      expect(await res.json()).toMatchObject({ [route === "/verify" ? "invalidReason" : "errorReason"]: reason });
+    });
+  });
+
+  it.each(["/verify", "/settle"] as const)("maps invalid EVM asset and numeric input through the real SDK on %s", async route => {
+    const { request, writeContract } = makeEvmExactApp();
+    const authorization = { from: "0x" + "33".repeat(20), to: evmRequirements.payTo, value: "1",
+      validAfter: "0", validBefore: String(Date.now()), nonce: "0x" + "ab".repeat(32) };
+    const payload = { signature: "0x" + "00".repeat(65), authorization };
+    const invalidNumber = await request(route, { ...payload, authorization: { ...authorization, value: "bad" } });
+    expect(invalidNumber.status).toBe(400);
+    const invalidAddress = await request(route, payload, { ...evmRequirements, asset: "bad" });
+    expect(invalidAddress.status).toBe(400);
+    expect(await invalidAddress.json()).toMatchObject({ [route === "/verify" ? "invalidReason" : "errorReason"]: "invalid_address" });
+    expect(writeContract).not.toHaveBeenCalled();
+  });
 
   it("accepts the same EIP-3009 signature with decimal or legacy hex uint256 fields", async () => {
     const { request, writeContract } = makeEvmExactApp();
@@ -265,7 +319,7 @@ describe("createApp /settle integration (P2-04)", () => {
   it("returns and persists the legacy EVM Exact settlement error for a malformed payload", async () => {
     const { request, writeContract } = makeEvmExactApp();
     const response = await request("/settle", {});
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ success: false, errorReason: "invalid_payload" });
     expect(saved).toMatchObject({ status: "failed", errorReason: "invalid_payload" });
     expect(writeContract).not.toHaveBeenCalled();

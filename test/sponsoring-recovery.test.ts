@@ -44,8 +44,21 @@ describe("local expired delegation recovery", () => {
     expect(operation.actions.find(action => action.kind === "undelegate")?.status).toBe("confirmed");
   });
 
+  it("only resolves the expired approval before the resource deadline", async () => {
+    const op = { key: "op", approvalTxID: "a", status: "failed_recovering",
+      request: { approvalExpiration: String(Date.now() - 1000) },
+      plan: { legs: [{ resource: "ENERGY", stakeSun: 1000000n }] },
+      actions: [{ kind: "approval", txID: "a", status: "unknown" },
+        { kind: "delegate", resource: "ENERGY", txID: "d", status: "confirmed" }],
+    } as Trc20SponsoringOperation;
+    const delegated = vi.fn(async () => 1000000n);
+    const result = await recoverExpiredOperation(op, { get: async () => op, save: async next => next },
+      { confirm: async () => "failed" } as Trc20ResourceSponsoringChain, delegated, Date.now() + 60000);
+    expect(result.actions[0].status).toBe("failed");
+    expect(delegated).not.toHaveBeenCalled();
+  });
   it.each([true, false])("resolves a never-submitted prepared Approval only after expiry (%s)", async expired => {
-    let operation = { key: "op", revision: 1, status: "failed_recovering", plan: { legs: [] },
+    let operation = { key: "op", approvalTxID: "approval", revision: 1, status: "failed_recovering", plan: { legs: [] },
       request: { approvalExpiration: String(Date.now() + (expired ? -1000 : 60000)) },
       actions: [{ kind: "approval", txID: "approval", signedTransaction: "aa", status: "prepared" }],
     } as unknown as Trc20SponsoringOperation;

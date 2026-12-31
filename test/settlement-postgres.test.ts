@@ -116,7 +116,7 @@ describe.skipIf(!url)("PostgreSQL settlement records", () => {
     const response = await settle({ ...requirements, asset: oversizedAddress }, {
       authorization: { from: oversizedAddress, nonce },
     }, result);
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(400);
     expect(await response.json()).toEqual(result);
     const { rows } = await getDatabasePool().query(
       "SELECT asset, payer, nonce, tx_hash, status, error_reason FROM settlements WHERE nonce = $1", [nonce]);
@@ -129,7 +129,7 @@ describe.skipIf(!url)("PostgreSQL settlement records", () => {
     const response = await settle(terms, {
       type: "refund", channelConfig: { payer }, authorization: { from: "x".repeat(129), nonce: "x".repeat(81) },
     }, result);
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(400);
     expect(await response.json()).toEqual(result);
     const { rows } = await getDatabasePool().query(
       "SELECT payer, nonce, status FROM settlements WHERE scheme = $1 AND amount = $2", [terms.scheme, terms.amount]);

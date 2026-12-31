@@ -59,7 +59,7 @@ describe("official Core service registration", () => {
       headers: { "content-type": "application/json" }, body: JSON.stringify({
         paymentPayload: { x402Version: 2, accepted: requirements, payload: {} }, paymentRequirements: requirements,
       }) });
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ isValid: false, invalidReason: "invalid_payload" });
     expect(signers.evm.writeContract).not.toHaveBeenCalled();
   });
@@ -78,7 +78,7 @@ describe("official Core service registration", () => {
         paymentPayload: { x402Version: 2, accepted: requirements, payload: { signature: `0x${"0".repeat(130)}` } },
         paymentRequirements: requirements,
       }) });
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ isValid: false, invalidReason: "invalid_exact_tron_payload_authorization" });
     expect(signers.tron.writeContract).not.toHaveBeenCalled();
   });
@@ -106,10 +106,10 @@ describe("official Core service registration", () => {
     });
     const headers = { "content-type": "application/json" };
     const verify = await app.request("http://localhost/verify", { method: "POST", headers, body });
-    expect(verify.status).toBe(200);
+    expect(verify.status).toBe(400);
     expect(await verify.json()).toMatchObject({ isValid: false, invalidReason: reason });
     const settle = await app.request("http://localhost/settle", { method: "POST", headers, body });
-    expect(settle.status).toBe(200);
+    expect(settle.status).toBe(400);
     expect(await settle.json()).toMatchObject({ success: false, errorReason: reason, transaction: "" });
     expect(signers.tron.readContract).not.toHaveBeenCalled();
     expect(signers.tron.writeContract).not.toHaveBeenCalled();

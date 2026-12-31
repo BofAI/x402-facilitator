@@ -8,6 +8,7 @@ export async function recoverExpiredOperation(
   store: Pick<Trc20SponsoringCoordinator, "get" | "save">,
   chain: Trc20ResourceSponsoringChain,
   delegated: (operation: Trc20SponsoringOperation, leg: Trc20ResourceLeg) => Promise<bigint>,
+  businessDeadline = 0,
 ): Promise<Trc20SponsoringOperation> {
   let current = (await store.get(operation.key))!;
   const errors: unknown[] = [];
@@ -21,7 +22,10 @@ export async function recoverExpiredOperation(
       return undefined;
     }
   }
-  for (const leg of current.plan.legs) {
+  // An Approval may expire before the 8-minute business deadline. In that
+  // window only resolve its receipt, never start early forced reclamation.
+  const reclaimable = Date.now() >= businessDeadline ? current.plan.legs : [];
+  for (const leg of reclaimable) {
     const outstanding = await attempt(() => delegated(current, leg));
     if (outstanding === undefined) continue;
     if (outstanding < 0n || outstanding > leg.stakeSun) throw new Error("sponsor_capacity_inconsistent");
@@ -63,15 +67,17 @@ export async function recoverExpiredOperation(
     if (status === undefined) continue;
     current = await store.save({ ...current, actions: current.actions.map(item => item.txID === txID ? { ...item, status } : item) });
   }
-  // The SDK creates the Approval action at admission, before any delegation.
-  // A crash before broadcast can therefore leave it prepared indefinitely.
-  // Only resolve it after expiry and a fresh allowance read through the chain
-  // guard; never rebroadcast it or release the capacity debt here.
-  const approval = current.actions.find(action => action.kind === "approval" && action.status === "prepared");
+  // The SDK prepares Approval before delegation. A crash or a lost reply can
+  // leave any of these non-terminal states in an older ledger.
+  const approval = current.actions.find(action => action.kind === "approval" &&
+    action.status !== "confirmed" && action.status !== "failed");
   if (approval && Number(current.request.approvalExpiration) <= Date.now()) {
-    const status = await attempt(() => chain.confirm(approval.txID));
-    if (status !== undefined) current = await store.save({ ...current,
-      actions: current.actions.map(action => action.txID === approval.txID ? { ...action, status } : action) });
+    if (approval.txID !== current.approvalTxID) throw new Error("sponsor_action_mismatch");
+    const status = await attempt(() => chain.confirm(approval.txID)) ?? "unknown";
+    // Keep prepared actions pending even when a solid read fails. SDK 2.1.6
+    // otherwise treats an expired prepared approval as failed on local time.
+    if (status !== approval.status) current = await store.save({ ...current,
+      actions: current.actions.map(action => action === approval ? { ...action, status } : action) });
   }
   if (errors.length === 1) throw errors[0];
   if (errors.length > 1) throw new RecoverableChainError(new AggregateError(errors, "sponsor_recovery_incomplete"));
