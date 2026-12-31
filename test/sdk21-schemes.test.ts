@@ -22,7 +22,11 @@ import { BoundedTronPendingSettlementStore } from "../src/tron-pending-settlemen
 
 const db = vi.hoisted(() => ({ saved: [] as Array<Record<string, unknown>>, locks: 0, unlocks: 0 }));
 vi.mock("../src/db/index.js", () => ({
-  getActiveApiKeyAuth: async () => [{ key: "sdk21-test-key", sellerId: "sdk21-seller" }],
+  getActiveApiKeyAuth: async () => [
+    { key: "sdk21-test-key", sellerId: "sdk21-seller" },
+    { key: "rotated-key", sellerId: "sdk21-seller" },
+    { key: "other-key", sellerId: "other-seller" },
+  ],
   getSettlementsByAuthorization: async () => [],
   getSettlementsBySeller: async () => [],
   getSettlementsByTxHash: async () => [],
@@ -132,8 +136,9 @@ function fixture(scheme: "upto" | "batch-settlement", pendingSettlementStore?: B
   core.onBeforeSettle(async () => { hooks.push("before-settle"); });
   core.onAfterSettle(async () => { hooks.push("settled"); });
   const app = createApp(core, deps);
-  const post = (route: "/verify" | "/settle", value: PaymentPayload, req = value.accepted) => app.request(route, {
-    method: "POST", headers: { "content-type": "application/json", "X-API-KEY": "sdk21-test-key" },
+  const post = (route: "/verify" | "/settle", value: PaymentPayload, req = value.accepted,
+    apiKey: string | null = "sdk21-test-key") => app.request(route, {
+    method: "POST", headers: { "content-type": "application/json", ...(apiKey && { "X-API-KEY": apiKey }) },
     body: JSON.stringify({ x402Version: 2, paymentPayload: value, paymentRequirements: req }),
   });
   return { state, writes, receipts, hooks, authorizations, authorizer, post, signer };
@@ -212,6 +217,34 @@ describe("published SDK 2.1 TRON upto through createApp HTTP", () => {
     expect(test.writes).toHaveLength(0);
     expect(db.saved).toHaveLength(0);
     expect([db.locks, db.unlocks]).toEqual([1, 1]);
+  });
+
+  it("only lets the original seller reconcile a pending Permit2 payment after nonce consumption", async () => {
+    const test = fixture("upto", new BoundedTronPendingSettlementStore(network));
+    const payload = await uptoPayment();
+    test.state.receipt = "pending";
+    const submitted = await test.post("/settle", payload);
+    expect(await submitted.json()).toMatchObject({ errorReason: "settlement_pending", transaction });
+    test.state.receipt = "success";
+    test.state.consumed = true;
+
+    for (const key of ["other-key", null]) {
+      const rejected = await test.post("/settle", payload, payload.accepted, key);
+      expect(await rejected.json()).toMatchObject({
+        success: false, errorReason: "permit2_nonce_consumed", transaction: "",
+      });
+    }
+    expect(test.receipts).toEqual([transaction]);
+    expect(db.saved).toHaveLength(1);
+    const retry = await test.post("/settle", payload, payload.accepted, "rotated-key");
+    expect(await retry.json()).toMatchObject({ success: true, transaction });
+    expect(test.writes).toHaveLength(1);
+    expect(test.receipts).toEqual([transaction, transaction]);
+    expect(db.saved).toMatchObject([
+      { sellerId: "sdk21-seller", status: "failed" },
+      { sellerId: "sdk21-seller", status: "success", txHash: transaction },
+    ]);
+    expect([db.locks, db.unlocks]).toEqual([4, 4]);
   });
 
   it("reconciles a confirmed TRON Permit2 payment by its original hash and releases the only slot", async () => {

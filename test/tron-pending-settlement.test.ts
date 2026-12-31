@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PaymentPayload, PaymentRequirements } from "@x402/core/types";
 import { GasFreeAPIClient } from "@bankofai/x402-tron/gasfree";
 import { ExactGasFreeTronScheme } from "@bankofai/x402-tron/gasfree/facilitator";
-import { BoundedTronPendingSettlementStore } from "../src/tron-pending-settlement.js";
+import { BoundedTronPendingSettlementStore, withSettlementSeller } from "../src/tron-pending-settlement.js";
 
 const network = "tron:3448148188";
 const address = "TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf";
@@ -36,6 +36,10 @@ describe("bounded TRON settlement tracking", () => {
 
     expect(await scheme.settle(payment(1), requirements)).toMatchObject({ errorReason: "settlement_pending" });
     expect(await scheme.settle(payment(2), requirements)).toMatchObject({ errorReason: "settlement_store_unavailable" });
+    const otherSeller = await withSettlementSeller("different-seller", () => scheme.settle(payment(1), requirements));
+    expect(otherSeller).toMatchObject({ success: false, transaction: "", errorReason: "settlement_store_unavailable" });
+    expect(otherSeller.extra?.gasfreeTraceId).toBeUndefined();
+    expect(poll).toHaveBeenCalledTimes(1);
     expect(submit).toHaveBeenCalledTimes(1);
 
     expect(await scheme.settle(payment(1), requirements)).toMatchObject({ success: true, transaction });
