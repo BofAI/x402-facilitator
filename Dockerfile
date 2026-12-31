@@ -1,5 +1,5 @@
 # x402 Facilitator v2 (TypeScript / Node)
-FROM node:24.22.2-bookworm-slim@sha256:01d566e8d94d8c619591d78652babfccd3c6992a3dffa9ed5ab39e11cf6c70e9 AS base
+FROM node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS base
 # CVE-2026-111497: use Bookworm's patched system Brotli in both stages.
 # DLA-4941-1: install the corrected Bookworm PAM build for CVE-2025-6020.
 # Fail the build if the configured Debian repositories do not provide the fix.

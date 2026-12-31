@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.8-rc.2] - 2026-12-31
+
+### Changed
+
+- Pin TronWeb 6.5.3 for Facilitator and both TRON SDK packages. Use Node.js 24.24.0 in CI and Docker.
+
 ## [2.3.8-rc.1] - 2026-12-31
 
 ### Fixed
