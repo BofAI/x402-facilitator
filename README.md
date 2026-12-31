@@ -132,6 +132,37 @@ multiple entries return `ready`, `mode` and a `networks` array, with HTTP 200 on
 when all entries are ready. Use network-specific probes if traffic should continue
 to healthy networks while another is recovering.
 
+Use `/health` for process liveness. Sponsoring readiness returns 200 when ready,
+404 when disabled, 409 during reconciliation, and 503 during startup or degradation.
+A 409 from recovery includes `Retry-After: 15`. Monitor sustained
+`trc20_sponsoring_ready == 0` per configured network separately from HTTP 5xx.
+A nonzero `trc20_sponsoring_active_operations` can reflect resources regenerating
+after a confirmed reclaim, even when new work is permitted.
+
+On startup and each recovery pass, the owner-locked worker revisits pending
+Approvals in the existing ledger. After the solidified block timestamp passes
+the signed expiry, it checks the original transaction ID. A successful receipt
+also requires sufficient current allowance for sponsorship success. A known
+contract failure or absence from both solidified lookups resolves the attempt
+as failed. Inconsistent responses and RPC failures keep the reservation for a
+later pass. The worker never resubmits an Approval or retries a payment.
+The normal reclaim, inventory and capacity checks still apply. Keep the same
+database and resource owner on upgrade. No manual status changes are needed.
+
+### Payment HTTP errors
+
+`/verify` and `/settle` retain their protocol fields on non-2xx responses.
+Malformed payment fields, unsupported scheme/network pairs and known signature
+format errors return 400. Sponsorship access denials return 403 and recovery
+conflicts return 409. Internal errors return 500, uncertain chain outcomes
+return 502, and known RPC or storage outages return 503. Never automatically
+resubmit a payment after an ambiguous response. Check the original transaction.
+Ordinary protocol outcomes such as insufficient balance and pending settlement
+can still return 200 with a negative result. Clients using HTTPFacilitatorClient
+must handle VerifyError and SettleError for non-2xx responses.
+
+### Sponsorship ledger
+
 PostgreSQL sponsorship owns only `sponsoring_operations`, `sponsoring_actions`
 and `sponsoring_expirations`. Their `pool` field is a deterministic SHA-256
 identifier of the canonical network/Owner pair, not a foreign key to a pool table.

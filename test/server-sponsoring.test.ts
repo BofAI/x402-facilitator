@@ -29,13 +29,14 @@ describe("resource sponsoring HTTP boundary", () => {
     expect(nileResult.status).toBe(200);
     expect(await nileResult.json()).toMatchObject(route === "/verify" ? { isValid: true } : { errorReason: "test_settlement_boundary" });
     expect((await send("tron:2494104990")).status).toBe(403);
-    expect((await send("tron:2494104990", true)).status).toBe(503);
+    expect((await send("tron:2494104990", true)).status).toBe(409);
     expect((await send("tron:728126428", true)).status).toBe(403);
     expect((await app.request("/sponsoring/ready?network=tron:0xcd8690dc")).status).toBe(200);
-    expect((await app.request("/sponsoring/ready?network=tron:2494104990")).status).toBe(503);
-    expect((await app.request("/sponsoring/ready?network=tron:728126428")).status).toBe(503);
+    expect((await app.request("/sponsoring/ready?network=tron:2494104990")).status).toBe(409);
+    expect((await app.request("/sponsoring/ready?network=tron:728126428")).status).toBe(404);
     const readiness = await app.request("/sponsoring/ready");
-    expect(readiness.status).toBe(503);
+    expect(readiness.status).toBe(409);
+    expect(readiness.headers.get("Retry-After")).toBe("15");
     expect(await readiness.json()).toMatchObject({ ready: false, networks: [
       { network: "tron:2494104990", ready: false }, { network: "tron:3448148188", ready: true },
     ] });
@@ -85,6 +86,19 @@ describe("resource sponsoring HTTP boundary", () => {
     expect(facilitator.verify).not.toHaveBeenCalled();
     expect(facilitator.settle).not.toHaveBeenCalled();
   });
+  it.each(["BOOTING", "DEGRADED"])("preserves 503 for %s even alongside a recovering network", async mode => {
+    const services = [mode, "RECOVERING"].map((state, index) => {
+      const network = index ? "tron:2494104990" : "tron:3448148188";
+      return { access: () => ({ network, ready: false }), readiness: () => ({ network, ready: false, mode: state }) } as SponsoringService;
+    });
+    const app = createApp({} as x402Facilitator, { rateLimit: { authenticated: "1000/minute", anonymous: "1000/minute" },
+      gasfreeSettings: () => null, metricsOnMainPort: false, metricsEndpoint: "/metrics", maxRequestBodyBytes: 100000, sponsoring: services });
+    const aggregate = await app.request("/sponsoring/ready");
+    expect(aggregate.status).toBe(503);
+    expect(await aggregate.json()).toMatchObject({ mode, ready: false });
+    expect((await app.request("/sponsoring/ready?network=tron:3448148188")).status).toBe(503);
+    expect((await app.request("/sponsoring/ready?network=tron:2494104990")).status).toBe(409);
+  });
   it("returns retryable recovery status without executing settlement", async () => {
     const payTo = "TJRabPrwbZy45sbavfcjinPJC18kjpRTv8";
     const facilitator = { verify: vi.fn(), settle: vi.fn(), getSupported: () => ({}) };
@@ -96,9 +110,9 @@ describe("resource sponsoring HTTP boundary", () => {
     const response = await app.request("/settle", { method: "POST", headers: { "content-type": "application/json", "X-API-KEY": "test-key" },
       body: JSON.stringify({ paymentRequirements: requirements, paymentPayload: { x402Version: 2, accepted: requirements, payload: {},
         extensions: { trc20ApprovalResourceSponsoring: {} } } }) });
-    expect(response.status).toBe(503);
+    expect(response.status).toBe(409);
     expect(response.headers.get("Retry-After")).toBe("15");
     expect(facilitator.settle).not.toHaveBeenCalled();
-    expect((await app.request("/sponsoring/ready")).status).toBe(503);
+    expect((await app.request("/sponsoring/ready")).status).toBe(409);
   });
 });

@@ -94,6 +94,60 @@ describe.skipIf(!url)("service with shared PostgreSQL coordinator", () => {
     return req;
   }
 
+  it.each([
+    ["unknown", "SUCCESS", true, "confirmed"],
+    ["submitted", "REVERT", false, "failed"],
+    ["prepared", "absent", false, "failed"],
+    ["unknown", "SUCCESS", false, "failed"],
+  ] as const)("resolves old %s Approval (%s, allowance=%s) on startup without rebroadcast", async (status, receipt, allowance, expected) => {
+    const req = request();
+    const created = Date.now() - 29 * 86400000;
+    req.approvalTimestamp = String(created);
+    req.approvalExpiration = String(created + 600000);
+    const key = `${config.network}:${req.approvalTxID}`;
+    await remote.runExclusive("owner", () => remote.admit({
+      key, network: config.network, payer, approvalTxID: req.approvalTxID, requestDigest: "legacy",
+      request: req, revision: 0, createdAtMs: created, recoveryStartedAtMs: created + 610000,
+      status: "failed_recovering", errorReason: "unknown_chain_state", budgetUnits: 1n,
+      plan: { energyRequired: 100n, bandwidthRequired: 0n, managementBandwidthRequired: 600n,
+        replacementCost: 1n, legs: [{ resource: "ENERGY", stakeSun: 1000000n, requiredUnits: 100n, delegatedUnits: 100n }] },
+      actions: [
+        { kind: "delegate", resource: "ENERGY", txID: "delegate", signedTransaction: "aa", status: "confirmed" },
+        { kind: "approval", txID: req.approvalTxID, signedTransaction: req.signedTransaction, status },
+        { kind: "undelegate", resource: "ENERGY", txID: "reclaim", signedTransaction: "bb", status: "confirmed" },
+      ],
+    }));
+    let solidTime = Number(req.approvalExpiration);
+    const rpc = vi.mocked(providers.HttpProvider.prototype.request);
+    rpc.mockImplementation(async (path, body) => {
+      if (path === "walletsolidity/getdelegatedresourceaccountindexv2" || path === "walletsolidity/getdelegatedresourcev2") return {};
+      if (path === "walletsolidity/getnowblock") return { block_header: { raw_data: { number: 200, timestamp: solidTime } } };
+      if (path === "walletsolidity/gettransactioninfobyid" && (body as { value: string }).value === req.approvalTxID)
+        return receipt === "absent" ? {} : { id: req.approvalTxID, blockNumber: 100, receipt: { result: receipt } };
+      if (path === "walletsolidity/gettransactionbyid" && (body as { value: string }).value === req.approvalTxID) return {};
+      throw new Error(`Unexpected RPC: ${path}`);
+    });
+    vi.mocked(fake.chain.allowanceSufficient).mockResolvedValue(allowance);
+    vi.mocked(fake.chain.capacityRecovered).mockResolvedValue(true);
+    const first = await service(false);
+    first.start();
+    await vi.waitFor(() => expect(first.readiness().mode).toBe("RECOVERING"));
+    await first.close();
+    expect(await remote.listRecoverable(100)).toHaveLength(1);
+    solidTime++;
+    const restarted = await service(false);
+    restarted.start();
+    await vi.waitFor(() => expect(restarted.readiness().mode).toBe("READY"));
+    const done = await remote.get(key);
+    expect(done?.status).toBe("recovered");
+    expect(done?.actions.find(a => a.kind === "approval")).toMatchObject({ txID: req.approvalTxID, status: expected });
+    expect(await remote.listRecoverable(100)).toHaveLength(0);
+    expect(fake.chain.broadcastApproval).not.toHaveBeenCalled();
+    expect(fake.chain.broadcast).not.toHaveBeenCalled();
+    expect(fake.chain.prepareDelegate).not.toHaveBeenCalled();
+    expect(fake.chain.prepareUndelegate).not.toHaveBeenCalled();
+  });
+
   it("requires an existing shared pool for PostgreSQL", async () => {
     await expect(createSponsoringService(config, settlement)).rejects.toThrow("sponsor_postgres_pool_required");
   });
@@ -195,12 +249,12 @@ describe.skipIf(!url)("service with shared PostgreSQL coordinator", () => {
     const app = createApp(facilitator as unknown as x402Facilitator, { rateLimit: { authenticated: "1000/minute", anonymous: "1000/minute" },
       gasfreeSettings: () => null, metricsOnMainPort: false, metricsEndpoint: "/metrics", maxRequestBodyBytes: 100000, sponsoring: [value] });
     for (const route of ["/verify", "/settle"]) {
-      for (const [candidate, authenticated, status] of [[req, true, 200], [request("b"), true, 503], [req, false, 403]] as const) {
+      for (const [candidate, authenticated, status] of [[req, true, route === "/verify" ? 200 : 502], [request("b"), true, 409], [req, false, 403]] as const) {
         const response = await app.request(route, { method: "POST", headers: { "content-type": "application/json",
           ...(authenticated ? { "X-API-KEY": "retry-test" } : {}) }, body: JSON.stringify({ paymentRequirements: candidate.paymentRequirements,
           paymentPayload: { ...candidate.paymentPayload, payload: { request: candidate }, extensions: { trc20ApprovalResourceSponsoring: {} } } }) });
         expect(response.status).toBe(status);
-        if (status === 503) expect(response.headers.get("Retry-After")).toBe("15");
+        if (status === 409) expect(response.headers.get("Retry-After")).toBe("15");
         const body = await response.json();
         if (!authenticated) expect(body).toMatchObject(route === "/verify" ? { invalidReason: "sponsor_auth_required" } : { errorReason: "sponsor_auth_required" });
         else if (candidate === req) expect(body).toMatchObject(route === "/verify" ? { isValid: true } : { errorReason: "unknown_chain_state" });

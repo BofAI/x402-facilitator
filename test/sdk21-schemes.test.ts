@@ -187,7 +187,7 @@ describe("published SDK 2.1 TRON upto through createApp HTTP", () => {
     const wrong = await uptoPayment();
     payload.payload.signature = wrong.payload.signature;
     const response = await test.post("/verify", payload);
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ isValid: false, invalidReason: "invalid_permit2_signature" });
     expect(test.writes).toHaveLength(0);
   });
@@ -258,14 +258,14 @@ describe("published upto account RPC failures through createApp HTTP", () => {
         return undefined;
       };
       const verify = await test.post("/verify", payload);
-      expect(verify.status).toBe(200);
+      expect(verify.status).toBe(503);
       const verified = await verify.json();
       expect(verified).toMatchObject({ isValid: false, invalidReason: "chain_read_failed",
         invalidMessage: "TRON contract read failed" });
       expect(JSON.stringify(verified)).not.toContain("private-marker");
       for (const amount of ["370", "0"]) {
         const response = await test.post("/settle", payload, { ...payload.accepted, amount });
-        expect(response.status).toBe(200);
+        expect(response.status).toBe(503);
         const settled = await response.json();
         expect(settled).toMatchObject({ success: false, errorReason: "chain_read_failed", transaction: "" });
         expect(JSON.stringify(settled)).not.toContain("private-marker");
@@ -327,7 +327,7 @@ describe("published SDK 2.1 TRON batch-settlement through createApp HTTP", () =>
   it("verifies refund vouchers with authorizer metadata and rejects unsigned refund settlement", async () => {
     const test = fixture("batch-settlement"), payload = await batchManagement("refund");
     const verify = await test.post("/verify", payload);
-    expect(verify.status).toBe(200);
+    expect(verify.status).toBe(400);
     expect(await verify.json()).toMatchObject({ isValid: false,
       invalidReason: "invalid_batch_settlement_tron_receiver_authorizer_mismatch" });
     const declared = await test.post("/verify", payload, {
@@ -335,7 +335,7 @@ describe("published SDK 2.1 TRON batch-settlement through createApp HTTP", () =>
     });
     expect(await declared.json()).toMatchObject({ isValid: true });
     const response = await test.post("/settle", payload);
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ success: false, transaction: "",
       errorReason: "invalid_batch_settlement_tron_refund_authorization_required" });
     expect(test.writes).toHaveLength(0);
@@ -412,17 +412,17 @@ describe("published SDK 2.1 protocol failure boundaries", () => {
     // A real Voucher signature cannot authorize a Permit2 deposit's different typed data.
     deposit.deposit.authorization.permit2Authorization.signature = deposit.voucher.signature;
     const verify = await test.post("/verify", payload);
-    expect(verify.status).toBe(200);
+    expect(verify.status).toBe(400);
     expect(await verify.json()).toMatchObject({ isValid: false, invalidReason: "invalid_batch_settlement_tron_permit2_invalid_signature" });
     const settle = await test.post("/settle", payload);
-    expect(settle.status).toBe(200);
+    expect(settle.status).toBe(400);
     expect(await settle.json()).toMatchObject({ success: false, errorReason: "invalid_batch_settlement_tron_permit2_invalid_signature" });
     expect(test.writes).toHaveLength(0);
   });
   it.each(["claim", "settle"] as const)("routes zero-timeout %s verify to the SDK rather than rejecting its HTTP envelope", async type => {
     const test = fixture("batch-settlement"), payload = await batchManagement(type);
     const response = await test.post("/verify", payload);
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ isValid: false, invalidReason: "invalid_batch_settlement_tron_payload_type" });
     // Core 2.29 sends returned rejections through onAfterVerify; failure hooks handle throws.
     expect(test.hooks).toEqual(["verified"]);
@@ -433,7 +433,7 @@ describe("published SDK 2.1 protocol failure boundaries", () => {
     const claims = payload.payload.claims as Array<{ voucher: { channel: ChannelConfig } }>;
     claims[0].voucher.channel = { ...channel, receiverAuthorizer: payer };
     const response = await test.post("/settle", payload);
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ success: false, errorReason: "invalid_batch_settlement_tron_authorizer_address_mismatch" });
     expect(test.authorizations).toHaveLength(0);
     expect(test.writes).toHaveLength(0);
